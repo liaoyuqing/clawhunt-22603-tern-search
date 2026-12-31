@@ -2,7 +2,8 @@
 
 - rustc 1.83.0 (90b35a623 2024-11-26); cargo 1.83.0; rustfmt 1.8.0-stable; clippy 1.83.0
   (toolchain 1.83.0-x86_64-pc-windows-msvc installed with rustup).
-- Target host: Windows, `E:\AI接单\Clawhunt-4\delivery\work\22603`.
+- Host: Windows (Asia/Shanghai), 2027-01-01; the task package root is `<repo>`; the starter
+  crate sits in `environment/workspace` inside `<repo>`.
 - The proposal named the container image `rust:1.83.0-slim-bookworm` with `--network none`.
   During delivery the Docker Hub registry and its configured mirrors timed out repeatedly
   (the official rust image pull did not complete in 40+ minutes across 4 attempts), so the

@@ -13,7 +13,7 @@
         "rt_query_merges_memory_and_disk_with_dedup",
         "rt_write_seq_is_strictly_increasing_and_used_as_visibility"
       ],
-      "first_output": " rt_query_merges_memory_and_disk_with_dedup\n    rt_write_seq_is_strictly_increasing_and_used_as_visibility\n\ntest result: FAILED. 24 passed; 3 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.12s\n\n   Compiling fnv v1.0.7\n   Compiling tern-engine v0.1.0 (E:\\AI\u93ba\u30e5\u5d1f\\Clawhunt-4\\delivery\\work\\22603\\repo\\build\\grade-candidate-38272)\n    Finished `test` profile [unoptimized + debuginfo] target(s) in 2.43s\n     Running tests\\hidden.rs (E:\\AI\u93ba\u30e5\u5d1f\\Clawhunt-4\\delivery\\work\\22603\\repo\\build\\target\\candidate\\debug\\deps\\hidden-9e0a7b413b6adadd.exe)\nerror: test failed, to rerun pass `--test hidden`\n"
+      "first_output": " rt_query_merges_memory_and_disk_with_dedup\n    rt_write_seq_is_strictly_increasing_and_used_as_visibility\n\ntest result: FAILED. 24 passed; 3 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.13s\n\n   Compiling fnv v1.0.7\n   Compiling tern-engine v0.1.0 (<task>/build/grade-candidate-16104)\n    Finished `test` profile [unoptimized + debuginfo] target(s) in 2.55s\n     Running tests\\hidden.rs (<task>/build/target/candidate/debug/deps/hidden-9e0a7b413b6adadd.exe)\nerror: test failed, to rerun pass `--test hidden`\n"
     },
     {
       "mutant": "V2_no_memory_delete_filter",
@@ -32,7 +32,7 @@
         "rt_write_seq_is_strictly_increasing_and_used_as_visibility",
         "rt_written_doc_is_visible_without_flush"
       ],
-      "first_output": "    rt_write_seq_is_strictly_increasing_and_used_as_visibility\n    rt_written_doc_is_visible_without_flush\n\ntest result: FAILED. 20 passed; 7 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.16s\n\n   Compiling fnv v1.0.7\n   Compiling tern-engine v0.1.0 (E:\\AI\u93ba\u30e5\u5d1f\\Clawhunt-4\\delivery\\work\\22603\\repo\\build\\grade-candidate-22264)\n    Finished `test` profile [unoptimized + debuginfo] target(s) in 2.88s\n     Running tests\\hidden.rs (E:\\AI\u93ba\u30e5\u5d1f\\Clawhunt-4\\delivery\\work\\22603\\repo\\build\\target\\candidate\\debug\\deps\\hidden-9e0a7b413b6adadd.exe)\nerror: test failed, to rerun pass `--test hidden`\n"
+      "first_output": "    rt_write_seq_is_strictly_increasing_and_used_as_visibility\n    rt_written_doc_is_visible_without_flush\n\ntest result: FAILED. 20 passed; 7 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.15s\n\n   Compiling fnv v1.0.7\n   Compiling tern-engine v0.1.0 (<task>/build/grade-candidate-33676)\n    Finished `test` profile [unoptimized + debuginfo] target(s) in 3.27s\n     Running tests\\hidden.rs (<task>/build/target/candidate/debug/deps/hidden-9e0a7b413b6adadd.exe)\nerror: test failed, to rerun pass `--test hidden`\n"
     },
     {
       "mutant": "V3_unpinned_bitmap_snapshot",
@@ -45,7 +45,7 @@
       "failed_cases": [
         "mg_delete_racing_compaction_is_never_resurrected"
       ],
-      "first_output": ":326:17\n    |\n326 |             let mut dropped = plan.deleted_docs;\n    |                 ----^^^^^^^\n    |                 |\n    |                 help: remove this `mut`\n    |\n    = note: `#[warn(unused_mut)]` on by default\n\nwarning: `tern-engine` (lib) generated 2 warnings (run `cargo fix --lib -p tern-engine` to apply 1 suggestion)\n    Finished `test` profile [unoptimized + debuginfo] target(s) in 2.77s\n     Running tests\\hidden.rs (E:\\AI\u93ba\u30e5\u5d1f\\Clawhunt-4\\delivery\\work\\22603\\repo\\build\\target\\candidate\\debug\\deps\\hidden-9e0a7b413b6adadd.exe)\nerror: test failed, to rerun pass `--test hidden`\n"
+      "first_output": ":326:17\n    |\n326 |             let mut dropped = plan.deleted_docs;\n    |                 ----^^^^^^^\n    |                 |\n    |                 help: remove this `mut`\n    |\n    = note: `#[warn(unused_mut)]` on by default\n\nwarning: `tern-engine` (lib) generated 2 warnings (run `cargo fix --lib -p tern-engine` to apply 1 suggestion)\n    Finished `test` profile [unoptimized + debuginfo] target(s) in 2.39s\n     Running tests\\hidden.rs (<task>/build/target/candidate/debug/deps/hidden-9e0a7b413b6adadd.exe)\nerror: test failed, to rerun pass `--test hidden`\n"
     },
     {
       "mutant": "V4_non_atomic_set_swap",
@@ -58,7 +58,7 @@
       "failed_cases": [
         "mg_concurrent_queries_see_old_or_new_set_only"
       ],
-      "first_output": " environment variable to display a backtrace\n\n\nfailures:\n    mg_concurrent_queries_see_old_or_new_set_only\n\ntest result: FAILED. 26 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.17s\n\n   Compiling fnv v1.0.7\n   Compiling tern-engine v0.1.0 (E:\\AI\u93ba\u30e5\u5d1f\\Clawhunt-4\\delivery\\work\\22603\\repo\\build\\grade-candidate-30928)\n    Finished `test` profile [unoptimized + debuginfo] target(s) in 2.36s\n     Running tests\\hidden.rs (E:\\AI\u93ba\u30e5\u5d1f\\Clawhunt-4\\delivery\\work\\22603\\repo\\build\\target\\candidate\\debug\\deps\\hidden-9e0a7b413b6adadd.exe)\nerror: test failed, to rerun pass `--test hidden`\n"
+      "first_output": " environment variable to display a backtrace\n\n\nfailures:\n    mg_concurrent_queries_see_old_or_new_set_only\n\ntest result: FAILED. 26 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.17s\n\n   Compiling fnv v1.0.7\n   Compiling tern-engine v0.1.0 (<task>/build/grade-candidate-25220)\n    Finished `test` profile [unoptimized + debuginfo] target(s) in 2.70s\n     Running tests\\hidden.rs (<task>/build/target/candidate/debug/deps/hidden-9e0a7b413b6adadd.exe)\nerror: test failed, to rerun pass `--test hidden`\n"
     },
     {
       "mutant": "V5_no_memory_layer",
@@ -78,7 +78,7 @@
         "rt_write_seq_is_strictly_increasing_and_used_as_visibility",
         "rt_written_doc_is_visible_without_flush"
       ],
-      "first_output": "    rt_write_seq_is_strictly_increasing_and_used_as_visibility\n    rt_written_doc_is_visible_without_flush\n\ntest result: FAILED. 19 passed; 8 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.29s\n\n   Compiling fnv v1.0.7\n   Compiling tern-engine v0.1.0 (E:\\AI\u93ba\u30e5\u5d1f\\Clawhunt-4\\delivery\\work\\22603\\repo\\build\\grade-candidate-34504)\n    Finished `test` profile [unoptimized + debuginfo] target(s) in 3.01s\n     Running tests\\hidden.rs (E:\\AI\u93ba\u30e5\u5d1f\\Clawhunt-4\\delivery\\work\\22603\\repo\\build\\target\\candidate\\debug\\deps\\hidden-9e0a7b413b6adadd.exe)\nerror: test failed, to rerun pass `--test hidden`\n"
+      "first_output": "    rt_write_seq_is_strictly_increasing_and_used_as_visibility\n    rt_written_doc_is_visible_without_flush\n\ntest result: FAILED. 19 passed; 8 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.12s\n\n   Compiling fnv v1.0.7\n   Compiling tern-engine v0.1.0 (<task>/build/grade-candidate-36400)\n    Finished `test` profile [unoptimized + debuginfo] target(s) in 3.99s\n     Running tests\\hidden.rs (<task>/build/target/candidate/debug/deps/hidden-9e0a7b413b6adadd.exe)\nerror: test failed, to rerun pass `--test hidden`\n"
     }
   ],
   "all_caught": true

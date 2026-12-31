@@ -45,7 +45,8 @@
     "seed_used_in_tests": true,
     "seed_doc": "seed-tern-18",
     "secret_hits": [],
-    "missing_required": []
+    "missing_required": [],
+    "hidden_in_workspace": false
   },
   "ok": true,
   "problems": []

@@ -63,6 +63,10 @@ def main():
                 'environment/workspace/Cargo.toml', 'tests/hidden.rs', 'scripts/grade.py', 'scripts/mutants.py']
     missing = [x for x in required if not (ROOT / x).exists()]
     report['checks']['missing_required'] = missing
+    leak = ROOT / 'environment' / 'workspace' / 'tests' / 'hidden.rs'
+    report['checks']['hidden_in_workspace'] = leak.exists()
+    if leak.exists():
+        problems.append('hidden tests must not be shipped inside environment/workspace')
     if missing:
         problems.append('missing required files: %s' % missing)
     report['ok'] = not problems

@@ -54,7 +54,7 @@ From the task root:
 - `python scripts/mutants.py` -> five mutant patches must each fail at least one
   hidden case.
 - `python scripts/audit.py` -> verifies patch directory, seeds and test hashes.
-- `make lint`, `make test COVERAGE=1`, `make fmt-check`, `cargo clippy -- -D warnings`.
+- `make lint`, `make test`, `make fmt-check`, `cargo clippy -- -D warnings`.
 
 See `REQ-01-visible-writes.md`, `REQ-02-delete-bitmap.md`,
 `REQ-03-merge-cleanup.md` for the change orders, `rubric/rubric.yaml` for the

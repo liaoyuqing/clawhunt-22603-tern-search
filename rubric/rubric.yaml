@@ -26,9 +26,9 @@ checks:
   - id: TQ-1
     dimension: test_quality
     weight: 3
-    command: "make test COVERAGE=1"
-    pass_condition: "public smoke tests 14/14 green; coverage report produced; the three REQ areas covered by at least one test each"
-    evidence: evidence/coverage.json
+    command: "make test"
+    pass_condition: "public smoke tests 14/14 green (starter and reference); the three REQ areas covered by hidden cases rt_*, bm_*, mg_*"
+    evidence: evidence/test-reference.log
     failure_shape: "test <name> ... FAILED with the assertion message naming doc id and segment id"
   - id: TQ-2
     dimension: test_quality

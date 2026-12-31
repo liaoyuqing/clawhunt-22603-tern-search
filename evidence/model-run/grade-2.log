@@ -5,7 +5,7 @@
     + CategoryInfo          : NotSpecified: (    Finished `t...get(s) in 0.01s:String) [], RemoteException
     + FullyQualifiedErrorId : NativeCommandError
  
-     Running tests\hidden.rs (E:\AI接单\Clawhunt-4\delivery\work\22603\targets\trial2grade\debug\deps\hidden-9bcbb2cb01fa
+     Running tests\hidden.rs (<task>\targets\trial2grade\debug\deps\hidden-9bcbb2cb01fa
 f88e.exe)
 
 running 27 tests
