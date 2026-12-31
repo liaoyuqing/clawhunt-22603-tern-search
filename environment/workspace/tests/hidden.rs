@@ -22,7 +22,12 @@ fn tmpdir(tag: &str) -> std::path::PathBuf {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    p.push(format!("tern-hidden-{}-{}-{}", tag, std::process::id(), nanos));
+    p.push(format!(
+        "tern-hidden-{}-{}-{}",
+        tag,
+        std::process::id(),
+        nanos
+    ));
     p
 }
 
@@ -44,7 +49,8 @@ fn sorted_keys(hits: &[tern::Hit]) -> Vec<String> {
 fn rt_written_doc_is_visible_without_flush() {
     let dir = tmpdir("visible");
     let eng = Engine::open(&dir, Options::default()).unwrap();
-    eng.add_document(Doc::new("k1", "alpha bravo alpha")).unwrap();
+    eng.add_document(Doc::new("k1", "alpha bravo alpha"))
+        .unwrap();
     let hits = eng.query("alpha").unwrap();
     assert_eq!(hits.len(), 1, "written doc must be visible before flush");
     assert_eq!(hits[0].key, "k1");
@@ -56,7 +62,9 @@ fn rt_write_seq_is_strictly_increasing_and_used_as_visibility() {
     let dir = tmpdir("seq");
     let eng = Engine::open(&dir, Options::default()).unwrap();
     let s1 = eng.add_document(Doc::new("k1", "alpha alpha")).unwrap();
-    let s2 = eng.add_document(Doc::new("k1", "alpha bravo bravo")).unwrap();
+    let s2 = eng
+        .add_document(Doc::new("k1", "alpha bravo bravo"))
+        .unwrap();
     let s3 = eng.add_document(Doc::new("k2", "alpha")).unwrap();
     assert!(s1 < s2 && s2 < s3, "write sequence must increase");
     let hits = eng.query("alpha").unwrap();
@@ -70,7 +78,8 @@ fn rt_duplicate_key_in_memory_returns_single_hit() {
     let dir = tmpdir("dedup");
     let eng = Engine::open(&dir, Options::default()).unwrap();
     eng.add_document(Doc::new("dup", "alpha charlie")).unwrap();
-    eng.add_document(Doc::new("dup", "alpha alpha delta")).unwrap();
+    eng.add_document(Doc::new("dup", "alpha alpha delta"))
+        .unwrap();
     let hits = eng.query("alpha").unwrap();
     assert_eq!(hits.len(), 1, "same key must not produce duplicate hits");
     assert_eq!(hits[0].seq, 2);
@@ -83,7 +92,8 @@ fn rt_query_merges_memory_and_disk_with_dedup() {
     let eng = Engine::open(&dir, Options::default()).unwrap();
     eng.add_document(Doc::new("k1", "alpha bravo")).unwrap();
     eng.flush().unwrap();
-    eng.add_document(Doc::new("k1", "alpha alpha charlie")).unwrap();
+    eng.add_document(Doc::new("k1", "alpha alpha charlie"))
+        .unwrap();
     eng.add_document(Doc::new("k2", "alpha delta")).unwrap();
     let hits = eng.query("alpha").unwrap();
     let ks = keys(&hits);
@@ -105,7 +115,11 @@ fn rt_old_segments_still_readable_after_switch() {
     eng.add_document(Doc::new("c", "alpha delta")).unwrap();
     let hits = eng.query("alpha").unwrap();
     let ks = sorted_keys(&hits);
-    assert_eq!(ks, vec!["a", "b", "c"], "disk and memory layers must both be readable");
+    assert_eq!(
+        ks,
+        vec!["a", "b", "c"],
+        "disk and memory layers must both be readable"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -116,7 +130,10 @@ fn rt_delete_in_memory_hides_doc_immediately() {
     eng.add_document(Doc::new("gone", "alpha bravo")).unwrap();
     let n = eng.delete("gone").unwrap();
     assert!(n >= 1, "delete must report at least one version");
-    assert!(eng.query("alpha").unwrap().is_empty(), "deleted memory doc must be hidden");
+    assert!(
+        eng.query("alpha").unwrap().is_empty(),
+        "deleted memory doc must be hidden"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -131,7 +148,10 @@ fn rt_flush_switches_memory_layer_to_disk() {
     assert_eq!(st.disk_segments, 1);
     let hits = eng.query("alpha").unwrap();
     assert_eq!(hits.len(), 1);
-    assert_eq!(hits[0].segment, r.segment_id, "hit must come from the flushed disk segment");
+    assert_eq!(
+        hits[0].segment, r.segment_id,
+        "hit must come from the flushed disk segment"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -139,7 +159,8 @@ fn rt_flush_switches_memory_layer_to_disk() {
 fn rt_score_is_independent_of_layer() {
     let dir = tmpdir("score");
     let eng = Engine::open(&dir, Options::default()).unwrap();
-    eng.add_document(Doc::new("k1", "alpha bravo alpha")).unwrap();
+    eng.add_document(Doc::new("k1", "alpha bravo alpha"))
+        .unwrap();
     let mem = eng.query("alpha").unwrap();
     assert_eq!(mem.len(), 1);
     let expect = 2.0 / (1.0 + (3.0f64 + 1.0).ln());
@@ -155,7 +176,10 @@ fn rt_score_is_independent_of_layer() {
 fn rt_empty_inputs_still_typed() {
     let dir = tmpdir("errs");
     let eng = Engine::open(&dir, Options::default()).unwrap();
-    assert!(matches!(eng.add_document(Doc::new("", "alpha")), Err(TernError::EmptyKey)));
+    assert!(matches!(
+        eng.add_document(Doc::new("", "alpha")),
+        Err(TernError::EmptyKey)
+    ));
     assert!(matches!(eng.query(" ... "), Err(TernError::EmptyQuery)));
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -189,7 +213,8 @@ fn bm_query_does_not_touch_tombstone_table() {
     let dir = tmpdir("bmlookup");
     let eng = Engine::open(&dir, Options::default()).unwrap();
     for i in 0..32 {
-        eng.add_document(Doc::new(format!("k{}", i), "alpha bravo charlie")).unwrap();
+        eng.add_document(Doc::new(format!("k{}", i), "alpha bravo charlie"))
+            .unwrap();
     }
     eng.flush().unwrap();
     for i in 0..8 {
@@ -199,7 +224,11 @@ fn bm_query_does_not_touch_tombstone_table() {
     let hits = eng.query("alpha").unwrap();
     let after = eng.stats().tombstone_lookups;
     assert_eq!(hits.len(), 24, "deleted docs must be hidden");
-    assert_eq!(after - before, 0, "query must not consult the tombstone table");
+    assert_eq!(
+        after - before,
+        0,
+        "query must not consult the tombstone table"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -228,7 +257,10 @@ fn bm_delete_multiple_versions_of_one_key() {
     eng.flush().unwrap();
     let n = eng.delete("k").unwrap();
     assert!(n >= 1);
-    assert!(eng.query("alpha").unwrap().is_empty(), "all versions must be hidden");
+    assert!(
+        eng.query("alpha").unwrap().is_empty(),
+        "all versions must be hidden"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -248,7 +280,8 @@ fn bm_other_docs_in_same_segment_stay_readable() {
     let dir = tmpdir("bmstay");
     let eng = Engine::open(&dir, Options::default()).unwrap();
     eng.add_document(Doc::new("a", "alpha bravo")).unwrap();
-    eng.add_document(Doc::new("b", "alpha alpha charlie")).unwrap();
+    eng.add_document(Doc::new("b", "alpha alpha charlie"))
+        .unwrap();
     eng.flush().unwrap();
     eng.delete("a").unwrap();
     let hits = eng.query("alpha").unwrap();
@@ -276,7 +309,11 @@ fn mg_compact_drops_deleted_docs() {
     eng.delete("c").unwrap();
     let report = eng.compact().unwrap();
     assert_eq!(report.docs_out, 2, "merge must copy only the 2 live docs");
-    assert!(report.deleted_dropped >= 2, "deleted docs dropped: {:?}", report.deleted_dropped);
+    assert!(
+        report.deleted_dropped >= 2,
+        "deleted docs dropped: {:?}",
+        report.deleted_dropped
+    );
     let ks = sorted_keys(&eng.query("alpha").unwrap());
     assert_eq!(ks, vec!["a", "d"]);
     let _ = std::fs::remove_dir_all(&dir);
@@ -298,7 +335,11 @@ fn mg_deleted_docs_do_not_resurrect_after_merge() {
     assert!(report.deleted_dropped >= 2);
     assert_eq!(eng.query("alpha").unwrap().len(), 1);
     assert_eq!(eng.query("alpha").unwrap()[0].key, "live");
-    assert_eq!(eng.query("bravo").unwrap().len(), 0, "dead doc term must be gone");
+    assert_eq!(
+        eng.query("bravo").unwrap().len(),
+        0,
+        "dead doc term must be gone"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -330,7 +371,10 @@ fn mg_delete_during_merge_is_not_lost() {
     eng.delete("b").unwrap();
     eng.compact().unwrap();
     let ks = sorted_keys(&eng.query("alpha").unwrap());
-    assert!(!ks.contains(&"b".to_string()), "merged set resurrected deleted key b");
+    assert!(
+        !ks.contains(&"b".to_string()),
+        "merged set resurrected deleted key b"
+    );
     assert_eq!(ks, vec!["a", "c"]);
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -340,11 +384,13 @@ fn mg_concurrent_queries_see_old_or_new_set_only() {
     let dir = tmpdir("mgconcurrent");
     let eng = Arc::new(Engine::open(&dir, Options::default()).unwrap());
     for i in 0..8 {
-        eng.add_document(Doc::new(format!("k{}", i), "alpha bravo")).unwrap();
+        eng.add_document(Doc::new(format!("k{}", i), "alpha bravo"))
+            .unwrap();
     }
     eng.flush().unwrap();
     for i in 8..16 {
-        eng.add_document(Doc::new(format!("k{}", i), "alpha bravo")).unwrap();
+        eng.add_document(Doc::new(format!("k{}", i), "alpha bravo"))
+            .unwrap();
     }
     eng.flush().unwrap();
     eng.delete("k0").unwrap();
@@ -381,9 +427,16 @@ fn mg_concurrent_queries_see_old_or_new_set_only() {
     }
     // Only the 15 live docs or the 16 pre-delete docs may be observed.
     for n in &all {
-        assert!(*n == 15 || *n == 16, "mixed segment set observed: {} hits", n);
+        assert!(
+            *n == 15 || *n == 16,
+            "mixed segment set observed: {} hits",
+            n
+        );
     }
-    assert!(all.contains(&15), "post-merge view (15 live docs) was never observed");
+    assert!(
+        all.contains(&15),
+        "post-merge view (15 live docs) was never observed"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -400,21 +453,32 @@ fn mg_merge_keeps_bitmap_consistent() {
     eng.flush().unwrap();
     eng.delete("c").unwrap();
     let ks = sorted_keys(&eng.query("alpha").unwrap());
-    assert_eq!(ks, vec!["b"], "bitmap must keep working after the segment set was swapped");
+    assert_eq!(
+        ks,
+        vec!["b"],
+        "bitmap must keep working after the segment set was swapped"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
-
 
 #[test]
 fn mg_delete_racing_compaction_is_never_resurrected() {
     let dir = tmpdir("mgrace");
     let eng = Arc::new(Engine::open(&dir, Options::default()).unwrap());
     for i in 0..200 {
-        eng.add_document(Doc::new(format!("r{}", i), "alpha bravo charlie delta echo foxtrot")).unwrap();
+        eng.add_document(Doc::new(
+            format!("r{}", i),
+            "alpha bravo charlie delta echo foxtrot",
+        ))
+        .unwrap();
     }
     eng.flush().unwrap();
     for i in 200..400 {
-        eng.add_document(Doc::new(format!("r{}", i), "alpha bravo charlie delta echo foxtrot")).unwrap();
+        eng.add_document(Doc::new(
+            format!("r{}", i),
+            "alpha bravo charlie delta echo foxtrot",
+        ))
+        .unwrap();
     }
     eng.flush().unwrap();
     // Start a compaction and delete a slice of keys while it is running.
@@ -429,7 +493,11 @@ fn mg_delete_racing_compaction_is_never_resurrected() {
     let hits = eng.query("alpha").unwrap();
     let ks = keys(&hits);
     for i in 0..50 {
-        assert!(!ks.contains(&format!("r{}", i)), "key r{} resurrected after racing merge", i);
+        assert!(
+            !ks.contains(&format!("r{}", i)),
+            "key r{} resurrected after racing merge",
+            i
+        );
     }
     assert_eq!(ks.len(), 350, "only the 350 live keys may remain");
     let _ = std::fs::remove_dir_all(&dir);
@@ -454,7 +522,11 @@ fn reg_corpus_and_baseline_scores() {
         let tf = tokenize(body).iter().filter(|t| *t == "alpha").count() as u32;
         let len = tokenize(body).len() as u32;
         let expect = tf as f64 / (1.0 + (len as f64 + 1.0).ln());
-        assert!((h.score - expect).abs() < 1e-12, "baseline score drift for {}", h.key);
+        assert!(
+            (h.score - expect).abs() < 1e-12,
+            "baseline score drift for {}",
+            h.key
+        );
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -488,7 +560,10 @@ fn reg_multi_term_query_needs_all_terms() {
 
 #[test]
 fn reg_tokenizer_and_segment_format_unchanged() {
-    assert_eq!(tokenize("Hello, WORLD! alpha-beta"), vec!["hello", "world", "alpha", "beta"]);
+    assert_eq!(
+        tokenize("Hello, WORLD! alpha-beta"),
+        vec!["hello", "world", "alpha", "beta"]
+    );
     let seg = Segment::build(3, vec![("k".into(), 1, "alpha bravo".into())]);
     let bytes = seg.encode();
     let back = Segment::decode(&bytes).unwrap();
@@ -497,7 +572,10 @@ fn reg_tokenizer_and_segment_format_unchanged() {
     let mut bad = bytes.clone();
     let n = bad.len();
     bad[n - 1] ^= 0xff;
-    assert!(matches!(Segment::decode(&bad), Err(TernError::CorruptSegment(_))));
+    assert!(matches!(
+        Segment::decode(&bad),
+        Err(TernError::CorruptSegment(_))
+    ));
 }
 
 #[test]

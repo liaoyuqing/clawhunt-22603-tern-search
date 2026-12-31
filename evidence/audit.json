@@ -30,8 +30,8 @@
     "hardcoded_doc_ids": [],
     "test_hashes": {
       "hidden_rs": {
-        "sha256": "e5f87149a1551c4b9ff8e49e56247116fff3d748529c36804708c44e4b43d2e5",
-        "bytes": 19888
+        "sha256": "25cba889db263e19c6b7e9d9d5596e266da06e3ee18791b52eadda000661cb0a",
+        "bytes": 20580
       },
       "smoke_rs": {
         "sha256": "932b7caf7c9669e2a78d6b6ebdcf4c0c63a9c08b6ef86ae921270d1f990b588b",
