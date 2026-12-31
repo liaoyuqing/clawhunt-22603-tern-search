@@ -9,3 +9,5 @@
 *.patch text eol=lf
 *.lock text eol=lf
 Makefile text eol=lf
+environment/workspace/vendor/** -text
+mutants/base/** -text

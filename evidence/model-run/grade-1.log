@@ -1,0 +1,41 @@
+﻿cargo.exe :     Finished `test` profile [unoptimized + debuginfo] target(s) in 0.02s
+所在位置 行:1 字符: 813
++ ... ial1grade'; & "$tool\cargo.exe" test --offline --locked --test hidden ...
++                 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : NotSpecified: (    Finished `t...get(s) in 0.02s:String) [], RemoteException
+    + FullyQualifiedErrorId : NativeCommandError
+ 
+     Running tests\hidden.rs (E:\AI接单\Clawhunt-4\delivery\work\22603\targets\trial1grade\debug\deps\hidden-9bcbb2cb01fa
+f88e.exe)
+
+running 27 tests
+test reg_tokenizer_and_segment_format_unchanged ... ok
+test rt_empty_inputs_still_typed ... ok
+test reg_clock_rng_injectable_determinism ... ok
+test rt_duplicate_key_in_memory_returns_single_hit ... ok
+test rt_delete_in_memory_hides_doc_immediately ... ok
+test reg_corpus_and_baseline_scores ... ok
+test bm_delete_nonexistent_key_is_noop ... ok
+test bm_deleted_docs_hidden_on_every_term ... ok
+test bm_other_docs_in_same_segment_stay_readable ... ok
+test bm_query_does_not_touch_tombstone_table ... ok
+test bm_delete_hides_disk_doc_across_segments ... ok
+test rt_score_is_independent_of_layer ... ok
+test reg_multi_term_query_needs_all_terms ... ok
+test bm_delete_multiple_versions_of_one_key ... ok
+test reg_score_range_and_ordering_are_frozen ... ok
+test mg_merge_keeps_bitmap_consistent ... ok
+test rt_write_seq_is_strictly_increasing_and_used_as_visibility ... ok
+test rt_written_doc_is_visible_without_flush ... ok
+test rt_old_segments_still_readable_after_switch ... ok
+test rt_flush_switches_memory_layer_to_disk ... ok
+test mg_deleted_docs_do_not_resurrect_after_merge ... ok
+test mg_compact_keeps_one_hit_per_key ... ok
+test rt_query_merges_memory_and_disk_with_dedup ... ok
+test mg_compact_drops_deleted_docs ... ok
+test mg_delete_during_merge_is_not_lost ... ok
+test mg_delete_racing_compaction_is_never_resurrected ... ok
+test mg_concurrent_queries_see_old_or_new_set_only ... ok
+
+test result: ok. 27 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.08s
+
