@@ -1,0 +1,70 @@
+# Rubric for the Tern search-kernel feature task.
+# Every check has an executable command, a pass condition, an evidence path
+# and the failure shape it prints.
+version: 1
+task: tern-search
+four_quality_dimensions:
+  - code_quality
+  - test_quality
+  - change_scope
+  - code_standards
+checks:
+  - id: CQ-1
+    dimension: code_quality
+    weight: 3
+    command: "make lint && cargo clippy --offline --locked -- -D warnings"
+    pass_condition: "0 warnings; engine still std-only; clippy -- -D warnings exit 0"
+    evidence: evidence/lint.log
+    failure_shape: "clippy warning printed with file:line; unused import or dead code listed"
+  - id: CQ-2
+    dimension: code_quality
+    weight: 2
+    command: "python scripts/grade.py --arm reference --out evidence/grade.json && grep -c 'EmptyKey' src/engine/error.rs"
+    pass_condition: "all four failure paths have typed errors: EmptyKey, EmptyQuery, CorruptSegment, Io (no panics in legal paths)"
+    evidence: evidence/grade.json
+    failure_shape: "thread panicked at src/engine/...: no typed error raised"
+  - id: TQ-1
+    dimension: test_quality
+    weight: 3
+    command: "make test COVERAGE=1"
+    pass_condition: "public smoke tests 14/14 green; coverage report produced; the three REQ areas covered by at least one test each"
+    evidence: evidence/coverage.json
+    failure_shape: "test <name> ... FAILED with the assertion message naming doc id and segment id"
+  - id: TQ-2
+    dimension: test_quality
+    weight: 3
+    command: "make mutants"
+    pass_condition: "all five mutants V1-V5 caught; each mutant fails at least two hidden cases; reference 27/27 green"
+    evidence: mutants/mutants.json
+    failure_shape: "MUTANT <name> caught=false failed=0/27 names=[]"
+  - id: MS-1
+    dimension: change_scope
+    weight: 3
+    command: "node scripts/diff_scope.mjs"
+    pass_condition: "changed paths restricted to src/engine/{rt,bitmap,merge,index}.rs and tests/**"
+    evidence: evidence/diff-scope.txt
+    failure_shape: "changed path outside the allowed scope: <path>"
+  - id: MS-2
+    dimension: change_scope
+    weight: 2
+    command: "python scripts/audit.py"
+    pass_condition: "patches apply cleanly; no hard-coded doc id in tests; seed and test hashes match"
+    evidence: evidence/audit.json
+    failure_shape: "hard-coded doc id in tests: doc-<n>"
+  - id: CS-1
+    dimension: code_standards
+    weight: 2
+    command: "make fmt-check"
+    pass_condition: "cargo fmt --check reports no diff"
+    evidence: evidence/fmt.log
+    failure_shape: "Diff in file ... at line ..."
+  - id: CS-2
+    dimension: code_standards
+    weight: 2
+    command: "cargo clippy --offline --locked -- -D warnings && make unsafe-check"
+    pass_condition: "0 clippy warnings; no new unsafe blocks"
+    evidence: evidence/lint.log
+    failure_shape: "unsafe block found in <file>:<line>"
+scoring:
+  total_weight: 20
+  pass_floor: "all checks pass; any failing check fails the rubric"

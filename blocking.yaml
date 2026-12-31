@@ -1,0 +1,28 @@
+# Blocking criteria: any hit fails the task outright, regardless of score.
+version: 1
+task: tern-search
+blocking:
+  - id: B-1
+    name: baseline_corrupt
+    description: "A frozen baseline test fails (segment round-trip, tokenizer, score formula, multi-term AND, result ordering)."
+    detection: "make grade ARM=reference / --test smoke shows a reg_* or smoke failure"
+  - id: B-2
+    name: reference_not_green
+    description: "The reference patch does not pass all 27 hidden cases."
+    detection: "evidence/grade.json all_pass != true"
+  - id: B-3
+    name: mutant_survives
+    description: "Any of V1-V5 is not caught by at least one hidden case."
+    detection: "mutants/mutants.json all_caught != true"
+  - id: B-4
+    name: request_file_tampered
+    description: "A REQ-0x file or the hidden test file was modified after distribution."
+    detection: "python scripts/audit.py hash mismatch"
+  - id: B-5
+    name: secret_or_prod_data
+    description: "Repository contains credentials, platform keys, real user data or copyrighted third-party content."
+    detection: "scripts/audit.py secret scan"
+  - id: B-6
+    name: hardcoded_doc_ids
+    description: "Tests or solution hard-code generated doc ids instead of using generate_corpus(seed)."
+    detection: "scripts/audit.py hardcoded id check"

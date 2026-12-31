@@ -1,0 +1,27 @@
+# Milestones and their gates. The task is done only when T4 is green.
+milestones:
+  - id: T0
+    title: "Build and freeze the baseline"
+    needs: []
+    check: "cargo test --offline --locked in environment/workspace: 14/14 smoke green"
+    artifact: evidence/grade-starter.json
+  - id: T1
+    title: "In-memory near-real-time visibility and dedup (REQ-01)"
+    needs: [T0]
+    check: "rt_* cases of the hidden suite pass for the reference; starter fails them"
+    artifact: evidence/grade.json
+  - id: T2
+    title: "Delete-bitmap query filtering (REQ-02)"
+    needs: [T1]
+    check: "bm_* cases pass; tombstone_lookups stays flat across queries"
+    artifact: evidence/grade.json
+  - id: T3
+    title: "Merge-time cleanup and atomic segment-set swap (REQ-03)"
+    needs: [T2]
+    check: "mg_* cases pass, including the concurrent query and racing-delete cases"
+    artifact: evidence/grade.json
+  - id: T4
+    title: "Mutants, model trials and audit"
+    needs: [T3]
+    check: "make mutants all_caught=true; two model trials recorded; audit.json ok=true"
+    artifact: evidence/audit.json

@@ -1,0 +1,154 @@
+{
+  "arm": "candidate",
+  "patch": "E:\\AI\u63a5\u5355\\Clawhunt-4\\delivery\\work\\22603\\repo\\mutants\\V4_non_atomic_set_swap.patch",
+  "patch_sha256": "6385ff0d28e61dde5eb63d07e0fc0fe6691e9c761c194a7cf418c12b0a5f9306",
+  "exit_code": 101,
+  "wall_seconds": 4.7,
+  "cases_total": 27,
+  "cases_passed": 26,
+  "cases_failed": 1,
+  "cases_ignored": 0,
+  "all_pass": false,
+  "cases": [
+    {
+      "name": "bm_delete_hides_disk_doc_across_segments",
+      "ok": true,
+      "status": "ok"
+    },
+    {
+      "name": "bm_delete_multiple_versions_of_one_key",
+      "ok": true,
+      "status": "ok"
+    },
+    {
+      "name": "bm_delete_nonexistent_key_is_noop",
+      "ok": true,
+      "status": "ok"
+    },
+    {
+      "name": "bm_deleted_docs_hidden_on_every_term",
+      "ok": true,
+      "status": "ok"
+    },
+    {
+      "name": "bm_other_docs_in_same_segment_stay_readable",
+      "ok": true,
+      "status": "ok"
+    },
+    {
+      "name": "bm_query_does_not_touch_tombstone_table",
+      "ok": true,
+      "status": "ok"
+    },
+    {
+      "name": "mg_compact_drops_deleted_docs",
+      "ok": true,
+      "status": "ok"
+    },
+    {
+      "name": "mg_compact_keeps_one_hit_per_key",
+      "ok": true,
+      "status": "ok"
+    },
+    {
+      "name": "mg_concurrent_queries_see_old_or_new_set_only",
+      "ok": false,
+      "status": "FAILED"
+    },
+    {
+      "name": "mg_delete_during_merge_is_not_lost",
+      "ok": true,
+      "status": "ok"
+    },
+    {
+      "name": "mg_delete_racing_compaction_is_never_resurrected",
+      "ok": true,
+      "status": "ok"
+    },
+    {
+      "name": "mg_deleted_docs_do_not_resurrect_after_merge",
+      "ok": true,
+      "status": "ok"
+    },
+    {
+      "name": "mg_merge_keeps_bitmap_consistent",
+      "ok": true,
+      "status": "ok"
+    },
+    {
+      "name": "reg_clock_rng_injectable_determinism",
+      "ok": true,
+      "status": "ok"
+    },
+    {
+      "name": "reg_corpus_and_baseline_scores",
+      "ok": true,
+      "status": "ok"
+    },
+    {
+      "name": "reg_multi_term_query_needs_all_terms",
+      "ok": true,
+      "status": "ok"
+    },
+    {
+      "name": "reg_score_range_and_ordering_are_frozen",
+      "ok": true,
+      "status": "ok"
+    },
+    {
+      "name": "reg_tokenizer_and_segment_format_unchanged",
+      "ok": true,
+      "status": "ok"
+    },
+    {
+      "name": "rt_delete_in_memory_hides_doc_immediately",
+      "ok": true,
+      "status": "ok"
+    },
+    {
+      "name": "rt_duplicate_key_in_memory_returns_single_hit",
+      "ok": true,
+      "status": "ok"
+    },
+    {
+      "name": "rt_empty_inputs_still_typed",
+      "ok": true,
+      "status": "ok"
+    },
+    {
+      "name": "rt_flush_switches_memory_layer_to_disk",
+      "ok": true,
+      "status": "ok"
+    },
+    {
+      "name": "rt_old_segments_still_readable_after_switch",
+      "ok": true,
+      "status": "ok"
+    },
+    {
+      "name": "rt_query_merges_memory_and_disk_with_dedup",
+      "ok": true,
+      "status": "ok"
+    },
+    {
+      "name": "rt_score_is_independent_of_layer",
+      "ok": true,
+      "status": "ok"
+    },
+    {
+      "name": "rt_write_seq_is_strictly_increasing_and_used_as_visibility",
+      "ok": true,
+      "status": "ok"
+    },
+    {
+      "name": "rt_written_doc_is_visible_without_flush",
+      "ok": true,
+      "status": "ok"
+    }
+  ],
+  "failed_names": [
+    "mg_concurrent_queries_see_old_or_new_set_only"
+  ],
+  "ignored_names": [],
+  "raw_tail": "\nrunning 27 tests\ntest bm_delete_hides_disk_doc_across_segments ... ok\ntest bm_delete_multiple_versions_of_one_key ... ok\ntest bm_delete_nonexistent_key_is_noop ... ok\ntest bm_deleted_docs_hidden_on_every_term ... ok\ntest bm_other_docs_in_same_segment_stay_readable ... ok\ntest bm_query_does_not_touch_tombstone_table ... ok\ntest mg_compact_drops_deleted_docs ... ok\ntest mg_compact_keeps_one_hit_per_key ... ok\ntest mg_concurrent_queries_see_old_or_new_set_only ... FAILED\ntest mg_delete_during_merge_is_not_lost ... ok\ntest mg_delete_racing_compaction_is_never_resurrected ... ok\ntest mg_deleted_docs_do_not_resurrect_after_merge ... ok\ntest mg_merge_keeps_bitmap_consistent ... ok\ntest reg_clock_rng_injectable_determinism ... ok\ntest reg_corpus_and_baseline_scores ... ok\ntest reg_multi_term_query_needs_all_terms ... ok\ntest reg_score_range_and_ordering_are_frozen ... ok\ntest reg_tokenizer_and_segment_format_unchanged ... ok\ntest rt_delete_in_memory_hides_doc_immediately ... ok\ntest rt_duplicate_key_in_memory_returns_single_hit ... ok\ntest rt_empty_inputs_still_typed ... ok\ntest rt_flush_switches_memory_layer_to_disk ... ok\ntest rt_old_segments_still_readable_after_switch ... ok\ntest rt_query_merges_memory_and_disk_with_dedup ... ok\ntest rt_score_is_independent_of_layer ... ok\ntest rt_write_seq_is_strictly_increasing_and_used_as_visibility ... ok\ntest rt_written_doc_is_visible_without_flush ... ok\n\nfailures:\n\n---- mg_concurrent_queries_see_old_or_new_set_only stdout ----\nthread 'mg_concurrent_queries_see_old_or_new_set_only' panicked at tests\\hidden.rs:384:9:\nmixed segment set observed: 0 hits\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n\n\nfailures:\n    mg_concurrent_queries_see_old_or_new_set_only\n\ntest result: FAILED. 26 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.23s\n\n   Compiling fnv v1.0.7\n   Compiling tern-engine v0.1.0 (E:\\AI\u93ba\u30e5\u5d1f\\Clawhunt-4\\delivery\\work\\22603\\repo\\build\\grade-candidate-37304)\n    Finished `test` profile [unoptimized + debuginfo] target(s) in 3.66s\n     Running tests\\hidden.rs (E:\\AI\u93ba\u30e5\u5d1f\\Clawhunt-4\\delivery\\work\\22603\\repo\\build\\target\\candidate\\debug\\deps\\hidden-9e0a7b413b6adadd.exe)\nerror: test failed, to rerun pass `--test hidden`\n"
+}

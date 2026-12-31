@@ -1,0 +1,52 @@
+{
+  "seed": "seed-tern-18",
+  "checks": {
+    "patches": {
+      "reference": {
+        "sha256": "fef83f830dfa3e0b89b60424c7d49523c32171327948b52759e4aed7e1fd3bb5",
+        "bytes": 35142
+      },
+      "V1_duplicate_hits": {
+        "sha256": "963bc73c683febf2495d7f6abc930628678140e91e18e918796c31c3d2e85282",
+        "bytes": 74108
+      },
+      "V2_no_memory_delete_filter": {
+        "sha256": "b4e550590b3fafec9b2320e3492975a887bef32994bb99e3f253fb2276354073",
+        "bytes": 59613
+      },
+      "V3_unpinned_bitmap_snapshot": {
+        "sha256": "b42c55470fc9e8b67f284bae286a87b1fb3335fd4826e1b9bc74ae5c063b3733",
+        "bytes": 35293
+      },
+      "V4_non_atomic_set_swap": {
+        "sha256": "6385ff0d28e61dde5eb63d07e0fc0fe6691e9c761c194a7cf418c12b0a5f9306",
+        "bytes": 35109
+      },
+      "V5_no_memory_layer": {
+        "sha256": "181e1f93209ebb049301b5371633daa4cb4e913eaad8871e762f82f41f383638",
+        "bytes": 34891
+      }
+    },
+    "hardcoded_doc_ids": [],
+    "test_hashes": {
+      "hidden_rs": {
+        "sha256": "e5f87149a1551c4b9ff8e49e56247116fff3d748529c36804708c44e4b43d2e5",
+        "bytes": 19888
+      },
+      "smoke_rs": {
+        "sha256": "932b7caf7c9669e2a78d6b6ebdcf4c0c63a9c08b6ef86ae921270d1f990b588b",
+        "bytes": 7860
+      },
+      "gen_rs": {
+        "sha256": "6b69192119d232fe8cef4c7801b753f2ca9332896ed65ca1b5b24400596f44a1",
+        "bytes": 1091
+      }
+    },
+    "seed_used_in_tests": true,
+    "seed_doc": "seed-tern-18",
+    "secret_hits": [],
+    "missing_required": []
+  },
+  "ok": true,
+  "problems": []
+}

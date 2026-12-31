@@ -1,0 +1,6 @@
+PATCH solution\reference.patch
+changed path src/engine/bitmap.rs
+changed path src/engine/index.rs
+changed path src/engine/merge.rs
+changed path src/engine/rt.rs
+scope ok

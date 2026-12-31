@@ -1,0 +1,10 @@
+graph LR
+  T0[T0 baseline frozen] --> T1[T1 REQ-01 memory layer]
+  T1 --> T2[T2 REQ-02 delete bitmap]
+  T2 --> T3[T3 REQ-03 merge cleanup + atomic swap]
+  T3 --> T4[T4 mutants + model trials + audit]
+  T0 --> AUD[scripts/audit.py]
+  T1 --> GR[scripts/grade.py]
+  T2 --> GR
+  T3 --> GR
+  GR --> T4

@@ -1,0 +1,24 @@
+[package]
+name = "tern-engine"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.83"
+description = "Tern search kernel: segments, postings, delete bitmaps, near-real-time visibility."
+license = "MIT"
+
+[lib]
+name = "tern"
+path = "src/lib.rs"
+
+[dependencies]
+# Only used by the public smoke test (checksum self-check). The engine itself
+# is standard-library only and builds without network access.
+fnv = "1.0.7"
+
+[dev-dependencies]
+
+[profile.test]
+debug = 1
+
+[profile.dev]
+debug = 1

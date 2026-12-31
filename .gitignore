@@ -1,0 +1,6 @@
+build/
+target/
+__pycache__/
+*.pyc
+# local build scratch directories, never committed
+mutants/base/.git/

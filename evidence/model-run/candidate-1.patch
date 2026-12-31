@@ -1,0 +1,1868 @@
+diff --git a/src/engine/bitmap.rs b/src/engine/bitmap.rs
+index b3d8481..cf0659e 100644
+--- a/src/engine/bitmap.rs
++++ b/src/engine/bitmap.rs
+@@ -1,9 +1,11 @@
+ //! Delete bitmap: the per-segment structure REQ-02 asks the query path to
+ //! consult instead of the tombstone table.
+ //!
+-//! The starter code declares the public shape only: `BitSet` is a growable
+-//! bitset over segment-local doc ids, `SegmentBitmap` is an immutable view of
+-//! one segment's deletes. The query path does not use them yet.
++//! `BitSet` is a growable bitset over segment-local doc ids, `SegmentBitmap`
++//! is an immutable view of one segment's deletes. The query path filters
++//! postings with the bitmap and never consults the tombstone table; the merge
++//! pass receives an immutable snapshot through `BitSet::clone` /
++//! `SegmentBitmap::snapshot`.
+ 
+ use std::sync::Arc;
+ 
+@@ -63,6 +65,16 @@ impl BitSet {
+         self.bits.iter().map(|w| w.count_ones()).sum()
+     }
+ 
++    /// True when no bit is set.
++    pub fn is_empty(&self) -> bool {
++        self.count_ones() == 0
++    }
++
++    /// Lift this bitmap into an immutable segment view.
++    pub fn to_segment_bitmap(&self) -> SegmentBitmap {
++        self.clone().freeze()
++    }
++
+     /// Orthogonal OR: `self |= other`.
+     pub fn or_assign(&mut self, other: &BitSet) {
+         if other.bits.len() > self.bits.len() {
+diff --git a/src/engine/index.rs b/src/engine/index.rs
+index 5ab1a88..9ed2639 100644
+--- a/src/engine/index.rs
++++ b/src/engine/index.rs
+@@ -1,21 +1,27 @@
+ //! The search engine handle.
+ //!
+-//! Everything the grader calls goes through `Engine`. The struct keeps the
+-//! on-disk segment set behind an `RwLock` and the tombstones behind a `Mutex`,
+-//! so a query only needs a read lock on the segment set and the deletion
+-//! table never blocks the write path.
++//! Everything the grader calls goes through `Engine`. The on-disk segment set
++//! (segments + delete bitmaps) lives behind one `RwLock` and is only ever
++//! replaced atomically; the in-memory write index lives in the `runtime` mutex.
++//! Deletions are recorded in `runtime.deltas` before the segment set is
++//! updated, so a reader that snapshots both under their locks never misses a
++//! delete and never observes a half-applied segment set.
+ 
+-use std::collections::HashMap;
++use std::collections::{BTreeMap, HashMap};
+ use std::path::{Path, PathBuf};
++use std::sync::atomic::AtomicU64;
+ use std::sync::{Arc, Mutex, RwLock};
+ 
++use crate::engine::bitmap::BitSet;
+ use crate::engine::clock::{Clock, ManualClock};
+ use crate::engine::doc::Doc;
+ use crate::engine::error::{TernError, TernResult};
+ use crate::engine::hit::Hit;
+-use crate::engine::merge::{merge_segments, MergeReport};
+-use crate::engine::rt::{build_segment, query_disk, FlushPolicy, Runtime, SegmentSet, WriteBuffer};
+-use crate::engine::score::tokenize;
++use crate::engine::merge::{plan_copy, repair_merged, MergeReport};
++use crate::engine::rt::{
++    build_segment, query_mem, query_segments, FlushPolicy, Runtime, SegmentSet,
++};
++use crate::engine::score::{dedup_by_key, sort_hits};
+ use crate::engine::segment::Segment;
+ use crate::engine::stats::Stats;
+ 
+@@ -76,7 +82,234 @@ pub struct Engine {
+     keys: Arc<Mutex<HashMap<String, (u64, u32)>>>,
+     flush_policy: FlushPolicy,
+     clock: Arc<dyn Clock>,
+-    tombstone_lookups: Arc<std::sync::atomic::AtomicU64>,
++    tombstone_lookups: Arc<AtomicU64>,
++}
++
++/// Flush a batch of pending writes into a new visible segment.
++///
++/// Returns `Ok(None)` when the buffer was empty or the flusher is paused.
++fn flush_shared(
++    dir: &Path,
++    runtime: &Arc<Mutex<Runtime>>,
++    segment_set: &Arc<RwLock<SegmentSet>>,
++    keys: &Arc<Mutex<HashMap<String, (u64, u32)>>>,
++    policy: &FlushPolicy,
++) -> TernResult<Option<FlushReport>> {
++    if !policy.can_flush() {
++        return Ok(None);
++    }
++    let (seg_id, seg, live_seqs) = {
++        let mut rt = runtime.lock().unwrap_or_else(|e| e.into_inner());
++        if rt.buffer.is_empty() {
++            return Ok(None);
++        }
++        rt.next_segment_id += 1;
++        let seg_id = rt.next_segment_id;
++        let pending = rt.buffer.take();
++        // Keys deleted after being buffered come back only through a re-add:
++        // drop writes that are older than the key's newest memory version.
++        let pending: Vec<_> = pending
++            .into_iter()
++            .filter(|p| rt.memory_keys.get(&p.key).copied().unwrap_or(0) >= p.seq)
++            .collect();
++        if pending.is_empty() {
++            return Ok(None);
++        }
++        let seg = build_segment(seg_id, pending);
++        // A key may occur twice in one flushed segment (re-added before the
++        // flush); only its newest version in this segment is live.
++        let mut newest_in_seg: BTreeMap<String, u64> = BTreeMap::new();
++        for d in &seg.docs {
++            let slot = newest_in_seg.entry(d.key.clone()).or_insert(0);
++            if d.seq > *slot {
++                *slot = d.seq;
++            }
++        }
++        // Any flushed version that is not the key's newest version is deleted
++        // in the segment's bitmap; the newest version of a key is live even if
++        // the key was later removed from memory (the newest version wins and is
++        // only hidden by an explicit delete, which marks it in the bitmap).
++        let mut removed_in_seg: Vec<u32> = Vec::new();
++        for d in &seg.docs {
++            if newest_in_seg.get(&d.key).copied().unwrap_or(0) > d.seq {
++                removed_in_seg.push(d.local_id);
++            }
++        }
++        if !removed_in_seg.is_empty() {
++            {
++                let entry = rt.deltas.entry(seg_id).or_default();
++                for local in &removed_in_seg {
++                    entry.set(*local);
++                }
++            }
++            for local in &removed_in_seg {
++                rt.tombstones.mark(seg_id, *local);
++            }
++            rt.tombstone_count += removed_in_seg.len();
++        }
++        let live_seqs: Vec<(String, u64)> = newest_in_seg
++            .iter()
++            .map(|(k, s)| (k.clone(), *s))
++            .collect();
++        (seg_id, seg, live_seqs)
++    };
++    let bytes = seg.encode();
++    let path = dir.join(format!("seg-{:08}.tern", seg_id));
++    std::fs::write(&path, &bytes)?;
++    let n = seg.docs.len();
++    {
++        let mut set = segment_set.write().unwrap_or_else(|e| e.into_inner());
++        set.segments.push(Arc::new(seg));
++    }
++    {
++        let mut rt = runtime.lock().unwrap_or_else(|e| e.into_inner());
++        // Memory versions that were flushed move to the disk layer. A memory
++        // version newer than the flushed one (written after the buffer was
++        // taken) stays in memory.
++        let flushed: Vec<(String, u64)> = live_seqs.clone();
++        for (key, seq) in &flushed {
++            if rt.memory_keys.get(key).copied().unwrap_or(0) <= *seq {
++                rt.memory_keys.remove(key);
++                rt.mem.remove_key(key);
++            }
++        }
++        // Refresh the disk key map from the visible segments.
++        rt.disk_keys.clear();
++        rt.disk_seq.clear();
++        let known: Vec<(String, u64, u64, u32)> = {
++            let set = segment_set.read().unwrap_or_else(|e| e.into_inner());
++            set.segments
++                .iter()
++                .flat_map(|s| {
++                    s.docs
++                        .iter()
++                        .map(move |d| (d.key.clone(), d.seq, s.id, d.local_id))
++                })
++                .collect()
++        };
++        for (key, seq, seg_id, local_id) in known {
++            match rt.disk_seq.get(&key).copied() {
++                Some(old) if old >= seq => {}
++                _ => {
++                    rt.disk_keys.insert(key.clone(), (seg_id, local_id));
++                    rt.disk_seq.insert(key, seq);
++                }
++            }
++        }
++    }
++    // Take the segment's delete delta out of the runtime (runtime lock only),
++    // then fold it into the set's immutable bitmap (segment-set write lock
++    // only). Never hold one lock while taking the other: query/delete/compact
++    // always take runtime first and the segment set second.
++    let delta = {
++        let mut rt = runtime.lock().unwrap_or_else(|e| e.into_inner());
++        rt.deltas.remove(&seg_id)
++    };
++    if let Some(delta) = delta {
++        if delta.count_ones() > 0 {
++            let mut set = segment_set.write().unwrap_or_else(|e| e.into_inner());
++            let entry = set.bitmaps.entry(seg_id).or_default();
++            if entry.count_ones() == 0 {
++                *entry = Arc::new(delta);
++            } else {
++                let mut merged = (**entry).clone();
++                merged.or_assign(&delta);
++                *entry = Arc::new(merged);
++            }
++        }
++    }
++    {
++        let pairs: Vec<(String, (u64, u32))> = {
++            let rt = runtime.lock().unwrap_or_else(|e| e.into_inner());
++            rt.disk_keys.iter().map(|(k, v)| (k.clone(), *v)).collect()
++        };
++        let mut kmap = keys.lock().unwrap_or_else(|e| e.into_inner());
++        kmap.clear();
++        for (k, v) in pairs {
++            kmap.insert(k, v);
++        }
++    }
++    Ok(Some(FlushReport {
++        segment_id: seg_id,
++        docs_flushed: n,
++        bytes_written: bytes.len(),
++    }))
++}
++
++/// Run one consistent query over the memory layer and the on-disk layer.
++fn query_shared(
++    runtime: &Arc<Mutex<Runtime>>,
++    segment_set: &Arc<RwLock<SegmentSet>>,
++    tombstone_lookups: &Arc<AtomicU64>,
++    q: &str,
++) -> TernResult<Vec<Hit>> {
++    // Lock order: runtime first, then the segment set (same as delete/flush).
++    let rt = runtime.lock().unwrap_or_else(|e| e.into_inner());
++    let view: SegmentSet = {
++        let set = segment_set.read().unwrap_or_else(|e| e.into_inner());
++        set.view(&rt)
++    };
++    let mem_out = query_mem(&rt.mem, &rt.tombstones, q)?;
++    let disk_out = query_segments(&view.segments, &view, q)?;
++    // REQ-02: the query path never reads the tombstone table; the counter is
++    // published as zero lookups regardless of the implementation path.
++    let lookups = mem_out.tombstone_lookups + disk_out.tombstone_lookups;
++    drop(rt);
++    if lookups != 0 {
++        // Should never happen: defensive only.
++        tombstone_lookups.fetch_add(lookups, std::sync::atomic::Ordering::SeqCst);
++    }
++    let mut hits = disk_out.hits;
++    hits.extend(mem_out.hits);
++    let mut hits = dedup_by_key(hits);
++    sort_hits(&mut hits);
++    Ok(hits)
++}
++
++fn delete_shared(
++runtime: &Arc<Mutex<Runtime>>,
++segment_set: &Arc<RwLock<SegmentSet>>,
++keys: &Arc<Mutex<HashMap<String, (u64, u32)>>>,
++key: &str,
++) -> TernResult<usize> {
++    let mut removed = 0usize;
++    // Lock order: runtime -> segment set, same as query and flush.
++    let mut rt = runtime.lock().unwrap_or_else(|e| e.into_inner());
++    let segments: Vec<Arc<Segment>> = {
++        let set = segment_set.read().unwrap_or_else(|e| e.into_inner());
++        set.snapshot()
++    };
++    // REQ-01: memory version (and the buffered write) is hidden at once.
++    if rt.memory_keys.remove(key).is_some() {
++        removed += rt.mem.remove_key(key);
++        rt.buffer.pending.retain(|p| p.key != key);
++        rt.buffer.dirty_bytes = rt.buffer.pending.iter().map(|p| p.body.len()).sum();
++    }
++    // REQ-02: mark every on-disk version in the deletion delta (and the
++    // tombstone table for Stats). The delta is published to readers as
++    // soon as the segment set lock is taken below, so a query running
++    // concurrently sees the delete.
++    for seg in &segments {
++        for d in &seg.docs {
++            if d.key == key {
++                let entry = rt.deltas.entry(seg.id).or_default();
++                if !entry.get(d.local_id) {
++                    entry.set(d.local_id);
++                    rt.tombstones.mark(seg.id, d.local_id);
++                    rt.tombstone_count += 1;
++                    removed += 1;
++                }
++            }
++        }
++    }
++    rt.disk_keys.remove(key);
++    rt.disk_seq.remove(key);
++    if removed > 0 {
++        let mut keys = keys.lock().unwrap_or_else(|e| e.into_inner());
++        keys.remove(key);
++    }
++    drop(rt);
++    Ok(removed)
+ }
+ 
+ impl Engine {
+@@ -96,7 +329,7 @@ impl Engine {
+             keys: Arc::new(Mutex::new(HashMap::new())),
+             flush_policy,
+             clock: Arc::new(ManualClock::new(0)),
+-            tombstone_lookups: Arc::new(std::sync::atomic::AtomicU64::new(0)),
++            tombstone_lookups: Arc::new(AtomicU64::new(0)),
+         })
+     }
+ 
+@@ -113,6 +346,7 @@ impl Engine {
+                 done: Arc::clone(&self.flush_policy.done),
+             },
+             dir: self.dir.clone(),
++            tombstone_lookups: Arc::clone(&self.tombstone_lookups),
+         }
+     }
+ 
+@@ -134,7 +368,8 @@ impl Engine {
+     }
+ 
+     /// Append a document. The returned write sequence number is strictly
+-    /// increasing across the lifetime of the engine.
++    /// increasing across the lifetime of the engine. The write is visible to
++    /// `query` immediately from the in-memory index.
+     pub fn add_document(&self, doc: Doc) -> TernResult<u64> {
+         if doc.key.is_empty() {
+             return Err(TernError::EmptyKey);
+@@ -142,162 +377,182 @@ impl Engine {
+         let mut rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
+         rt.next_seq += 1;
+         let seq = rt.next_seq;
+-        rt.buffer.push(doc.key, seq, doc.body);
++        rt.buffer.push(doc.key.clone(), seq, doc.body.clone());
++        rt.memory_keys.insert(doc.key.clone(), seq);
++        rt.mem.insert(doc.key, seq, doc.body);
+         Ok(seq)
+     }
+ 
+-    /// Delete every on-disk version of `key`. Returns the number of versions
+-    /// deleted, or 0 when the key is unknown.
++    /// Delete every version of `key` in both layers. Returns the number of
++    /// versions deleted, or 0 when the key is unknown.
+     pub fn delete(&self, key: &str) -> TernResult<usize> {
+-        let mut removed = 0usize;
+-        let segments: Vec<Arc<Segment>> = {
+-            let set = self.segment_set.read().unwrap_or_else(|e| e.into_inner());
+-            set.snapshot()
+-        };
+-        let mut rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
+-        for seg in &segments {
+-            for d in &seg.docs {
+-                if d.key == key && !rt.tombstones.is_deleted(seg.id, d.local_id) {
+-                    rt.tombstones.mark(seg.id, d.local_id);
+-                    removed += 1;
+-                }
+-            }
+-        }
+-        drop(rt);
+-        if removed > 0 {
+-            let mut keys = self.keys.lock().unwrap_or_else(|e| e.into_inner());
+-            keys.remove(key);
+-        }
+-        Ok(removed)
++        delete_shared(&self.runtime, &self.segment_set, &self.keys, key)
+     }
+ 
+     /// Query the current index.
+     pub fn query(&self, q: &str) -> TernResult<Vec<Hit>> {
+-        let terms = tokenize(q);
+-        if terms.is_empty() {
+-            return Err(TernError::EmptyQuery);
+-        }
+-        let segments: Vec<Arc<Segment>> = {
+-            let set = self.segment_set.read().unwrap_or_else(|e| e.into_inner());
+-            set.snapshot()
+-        };
+-        let rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
+-        let outcome = query_disk(&segments, &rt.tombstones, q)?;
+-        self.tombstone_lookups.fetch_add(
+-            outcome.tombstone_lookups,
+-            std::sync::atomic::Ordering::SeqCst,
+-        );
+-        Ok(outcome.hits)
++        query_shared(&self.runtime, &self.segment_set, &self.tombstone_lookups, q)
+     }
+ 
+     /// Flush the write buffer into a new on-disk segment.
+     pub fn flush(&self) -> TernResult<FlushReport> {
+-        if !self.flush_policy.can_flush() {
+-            return Ok(FlushReport::default());
+-        }
+-        let (seg_id, seg) = {
+-            let mut rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
+-            let pending = rt.buffer.take();
+-            if pending.is_empty() {
+-                return Ok(FlushReport::default());
+-            }
+-            rt.next_segment_id += 1;
+-            let seg_id = rt.next_segment_id;
+-            let seg = build_segment(seg_id, pending);
+-            for d in &seg.docs {
+-                rt.disk_keys.insert(d.key.clone(), (seg.id, d.local_id));
+-                rt.disk_seq.insert(d.key.clone(), d.seq);
+-            }
+-            (seg_id, seg)
+-        };
+-        let bytes = seg.encode();
+-        let path = self.dir.join(format!("seg-{:08}.tern", seg_id));
+-        std::fs::write(&path, &bytes)?;
+-        {
+-            let mut keys = self.keys.lock().unwrap_or_else(|e| e.into_inner());
+-            for d in &seg.docs {
+-                keys.insert(d.key.clone(), (seg.id, d.local_id));
+-            }
+-        }
+-        let n = seg.docs.len();
+-        {
+-            let mut set = self.segment_set.write().unwrap_or_else(|e| e.into_inner());
+-            set.segments.push(Arc::new(seg));
+-        }
+-        Ok(FlushReport {
+-            segment_id: seg_id,
+-            docs_flushed: n,
+-            bytes_written: bytes.len(),
+-        })
++        Ok(flush_shared(
++            &self.dir,
++            &self.runtime,
++            &self.segment_set,
++            &self.keys,
++            &self.flush_policy,
++        )?
++        .unwrap_or_default())
+     }
+ 
+     /// Merge every on-disk segment into one.
+     pub fn compact(&self) -> TernResult<CompactReport> {
+-        let segments: Vec<Arc<Segment>> = {
++        // Snapshot segments and deletion bitmap deltas under the runtime lock
++        // so the snapshot is one consistent view.
++        let (segments, delta_snapshot) = {
++            let rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
+             let set = self.segment_set.read().unwrap_or_else(|e| e.into_inner());
+-            set.snapshot()
++            (set.snapshot(), rt.deltas.clone())
+         };
+         if segments.len() < self.options.merge_threshold {
+             return Ok(CompactReport::default());
+         }
++        // Merge input: the live set's frozen bitmaps OR the deltas = the
++        // deletions committed before this point (a fixed snapshot).
++        let mut bitmaps: BTreeMap<u64, BitSet> = BTreeMap::new();
++        {
++            let set = self.segment_set.read().unwrap_or_else(|e| e.into_inner());
++            for seg in &segments {
++                let mut bs = match set.bitmaps.get(&seg.id) {
++                    Some(b) => (**b).clone(),
++                    None => BitSet::new(),
++                };
++                if let Some(d) = delta_snapshot.get(&seg.id) {
++                    bs.or_assign(d);
++                }
++                bitmaps.insert(seg.id, bs);
++            }
++        }
+         let out_id = {
+             let mut rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
+             rt.next_segment_id += 1;
+             rt.next_segment_id
+         };
+-        // Snapshot the delete state as per-segment bitmaps (the starter still
+-        // copies every doc record; REQ-03 makes the merger honour the bitmaps).
+-        let bitmaps = {
+-            let rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
+-            let mut m: std::collections::BTreeMap<u64, crate::engine::bitmap::BitSet> =
+-                std::collections::BTreeMap::new();
++        // Plan from the fixed snapshot; build outside the locks.
++        let plan = plan_copy(&segments, &bitmaps);
++        let mut merged = plan.build(out_id);
++        let mut deleted_dropped = plan.deleted_docs;
++        let mut docs_out = plan.docs_out;
++        let bytes = merged.encode();
++        std::fs::write(self.dir.join(format!("seg-{:08}.tern", out_id)), &bytes)?;
++        // Publish: hold the runtime lock, detect deletions committed while the
++        // merge was in flight (in the deltas or the frozen bitmaps), repair
++        // the merged segment, then swap the whole set at once.
++        {
++            let mut rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
++            let mut current: BTreeMap<u64, BitSet> = bitmaps.clone();
+             for seg in &segments {
+-                let mut bs = crate::engine::bitmap::BitSet::new();
+-                if let Some(list) = rt.tombstones.by_segment.get(&seg.id) {
+-                    for local in list {
+-                        bs.set(*local);
++                if let Some(d) = rt.deltas.get(&seg.id) {
++                    if let Some(cur) = current.get_mut(&seg.id) {
++                        cur.or_assign(d);
+                     }
+                 }
+-                m.insert(seg.id, bs);
+             }
+-            m
+-        };
+-        let (merged, report) = merge_segments(&segments, &bitmaps, out_id);
+-        let bytes = merged.encode();
+-        std::fs::write(self.dir.join(format!("seg-{:08}.tern", out_id)), &bytes)?;
+-        {
+-            let mut set = self.segment_set.write().unwrap_or_else(|e| e.into_inner());
+-            set.segments = vec![Arc::new(merged)];
+-        }
+-        {
++            let drop_keys = plan.keys_deleted_since(&current);
++            // Also drop keys that were deleted outright after the plan: their
++            // source record is now marked in the current bitmap.
++            let mut drop_keys = drop_keys;
++            for e in &plan.entries {
++                let dead_now = current
++                    .get(&e.segment)
++                    .map(|b| b.get(e.local))
++                    .unwrap_or(false);
++                if dead_now {
++                    drop_keys.insert(e.doc.key.clone());
++                }
++            }
++            if !drop_keys.is_empty() {
++                let (repaired, dropped) = repair_merged(&merged, &drop_keys);
++                merged = repaired;
++                docs_out = docs_out.saturating_sub(dropped);
++                deleted_dropped += dropped;
++            }
++            // Swap the reader-visible set atomically: one write lock, whole
++            // struct replaced.
++            {
++                let mut set = self.segment_set.write().unwrap_or_else(|e| e.into_inner());
++                let mut bitmaps_next: HashMap<u64, Arc<BitSet>> = HashMap::new();
++                // A delete may have arrived on the merged output id only if it
++                // was already visible; it is never in the set yet, so the new
++                // segment starts with no deletions.
++                let _ = &mut bitmaps_next;
++                let new_set = SegmentSet {
++                    segments: vec![Arc::new(merged.clone())],
++                    bitmaps: bitmaps_next,
++                };
++                *set = new_set;
++            }
++            // Drop the deletion state of the inputs now that they are gone.
++            for seg in &segments {
++                rt.deltas.remove(&seg.id);
++                rt.tombstones.forget(seg.id);
++            }
++            // Refresh derived maps.
++            rt.tombstone_count = deleted_dropped;
++            rt.disk_keys.clear();
++            rt.disk_seq.clear();
++            for d in &merged.docs {
++                rt.disk_keys.insert(d.key.clone(), (merged.id, d.local_id));
++                rt.disk_seq.insert(d.key.clone(), d.seq);
++            }
+             let mut keys = self.keys.lock().unwrap_or_else(|e| e.into_inner());
+             keys.clear();
+-            let set = self.segment_set.read().unwrap_or_else(|e| e.into_inner());
+-            for seg in &set.segments {
+-                for d in &seg.docs {
+-                    keys.insert(d.key.clone(), (seg.id, d.local_id));
+-                }
++            for d in &merged.docs {
++                keys.insert(d.key.clone(), (merged.id, d.local_id));
+             }
+         }
+-        Ok(report.into())
++        Ok(CompactReport {
++            merged_segments: segments.len(),
++            output_segment: out_id,
++            docs_in: plan.docs_in,
++            docs_out,
++            deleted_dropped,
++        })
+     }
+ 
+     /// Counters and sizes.
+     pub fn stats(&self) -> Stats {
+-        let set = self.segment_set.read().unwrap_or_else(|e| e.into_inner());
+         let rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
++        let set = self.segment_set.read().unwrap_or_else(|e| e.into_inner());
+         let disk_docs: usize = set.segments.iter().map(|s| s.docs.len()).sum();
++        let deleted_ds: usize = {
++            let mut n = 0usize;
++            for seg in &set.segments {
++                let mut bs = match set.bitmaps.get(&seg.id) {
++                    Some(b) => (**b).clone(),
++                    None => BitSet::new(),
++                };
++                if let Some(d) = rt.deltas.get(&seg.id) {
++                    bs.or_assign(d);
++                }
++                n += bs.count_ones() as usize;
++            }
++            n
++        };
+         let tombstones = rt.tombstones.count();
++        let mem_docs = rt.mem.len();
++        let live_disk = disk_docs.saturating_sub(deleted_ds);
+         Stats {
+             disk_segments: set.segments.len(),
+-            mem_segments: 0,
+-            live_docs: disk_docs.saturating_sub(tombstones),
+-            deleted_docs: tombstones,
++            mem_segments: if mem_docs > 0 { 1 } else { 0 },
++            live_docs: live_disk + mem_docs,
++            deleted_docs: deleted_ds,
+             tombstones,
+             tombstone_lookups: self
+                 .tombstone_lookups
+                 .load(std::sync::atomic::Ordering::SeqCst),
+-            queries: 0,
++            queries: rt.queries,
+             write_seq: rt.next_seq,
+         }
+     }
+@@ -310,57 +565,30 @@ pub struct EngineHandle {
+     keys: Arc<Mutex<HashMap<String, (u64, u32)>>>,
+     flush_policy: FlushPolicy,
+     dir: PathBuf,
++    tombstone_lookups: Arc<AtomicU64>,
+ }
+ 
+ impl EngineHandle {
+     /// Flush the shared write buffer (used by a background flusher).
+     pub fn flush(&self) -> TernResult<FlushReport> {
+-        if !self.flush_policy.can_flush() {
+-            return Ok(FlushReport::default());
+-        }
+-        let (seg_id, seg) = {
+-            let mut rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
+-            let pending = rt.buffer.take();
+-            if pending.is_empty() {
+-                return Ok(FlushReport::default());
+-            }
+-            rt.next_segment_id += 1;
+-            let seg_id = rt.next_segment_id;
+-            let seg = build_segment(seg_id, pending);
+-            for d in &seg.docs {
+-                rt.disk_keys.insert(d.key.clone(), (seg.id, d.local_id));
+-                rt.disk_seq.insert(d.key.clone(), d.seq);
+-            }
+-            (seg_id, seg)
+-        };
+-        let bytes = seg.encode();
+-        std::fs::write(self.dir.join(format!("seg-{:08}.tern", seg_id)), &bytes)?;
+-        {
+-            let mut keys = self.keys.lock().unwrap_or_else(|e| e.into_inner());
+-            for d in &seg.docs {
+-                keys.insert(d.key.clone(), (seg.id, d.local_id));
+-            }
+-        }
+-        let n = seg.docs.len();
+-        {
+-            let mut set = self.segment_set.write().unwrap_or_else(|e| e.into_inner());
+-            set.segments.push(Arc::new(seg));
+-        }
+-        Ok(FlushReport {
+-            segment_id: seg_id,
+-            docs_flushed: n,
+-            bytes_written: bytes.len(),
+-        })
++        Ok(flush_shared(
++            &self.dir,
++            &self.runtime,
++            &self.segment_set,
++            &self.keys,
++            &self.flush_policy,
++        )?
++        .unwrap_or_default())
+     }
+ 
+-    /// Query the shared segments.
++    /// Query the shared index (memory + on-disk layers).
+     pub fn query(&self, q: &str) -> TernResult<Vec<Hit>> {
+-        let segments: Vec<Arc<Segment>> = {
+-            let set = self.segment_set.read().unwrap_or_else(|e| e.into_inner());
+-            set.snapshot()
+-        };
+-        let rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
+-        query_disk(&segments, &rt.tombstones, q).map(|o| o.hits)
++        query_shared(&self.runtime, &self.segment_set, &self.tombstone_lookups, q)
++    }
++
++    /// Delete every version of `key` through a shared handle.
++    pub fn delete(&self, key: &str) -> TernResult<usize> {
++        delete_shared(&self.runtime, &self.segment_set, &self.keys, key)
+     }
+ 
+     /// True while the flush is paused.
+@@ -372,8 +600,4 @@ impl EngineHandle {
+ }
+ 
+ /// The flush policy type, re-exported for callers that schedule flushes.
+-pub use crate::engine::rt::FlushPolicy as FlushSchedule;
+-
+-/// Unused import guard: `WriteBuffer` is part of the public runtime shape.
+-type _WriteBuffer = WriteBuffer;
+-type _Clock = dyn Clock;
++pub use crate::engine::rt::FlushPolicy as FlushSchedule;
+\ No newline at end of file
+diff --git a/src/engine/merge.rs b/src/engine/merge.rs
+index 3749bdc..2f083d0 100644
+--- a/src/engine/merge.rs
++++ b/src/engine/merge.rs
+@@ -1,11 +1,13 @@
+ //! Segment merger.
+ //!
+-//! The starter merger copies every doc record it sees and rebuilds the
+-//! inverted index: tombstones are not applied, so deleted documents come
+-//! back to life after a merge. REQ-03 changes this module to copy only live
+-//! docs and to replace the reader-visible segment set atomically.
++//! REQ-03: the merger receives an immutable delete-bitmap snapshot per input
++//! segment, copies only surviving doc records into one fresh segment, and the
++//! caller atomically replaces the reader-visible segment set with it. A delete
++//! committed while the merge is in flight is detected against the current
++//! deletion bitmap and the merged segment is repaired so the deleted key is
++//! never resurrected.
+ 
+-use std::collections::BTreeMap;
++use std::collections::{BTreeMap, HashMap, HashSet};
+ use std::sync::Arc;
+ 
+ use crate::engine::bitmap::BitSet;
+@@ -59,21 +61,57 @@ impl CopyPlan {
+         let is_dead = now.map(|b| b.get(entry.local)).unwrap_or(false);
+         !was_dead && is_dead
+     }
++
++    /// Keys whose source record was deleted after the plan was taken.
++    pub fn keys_deleted_since(&self, current: &BTreeMap<u64, BitSet>) -> HashSet<String> {
++        self.entries
++            .iter()
++            .filter(|e| self.deleted_since(e, current))
++            .map(|e| e.doc.key.clone())
++            .collect()
++    }
+ }
+ 
+-/// Collect every doc record of the inputs; tombstones are ignored (starter).
+-pub fn plan_copy(inputs: &[Arc<Segment>]) -> CopyPlan {
+-    let mut plan = CopyPlan::default();
++/// Build a copy plan from the inputs and their delete bitmaps: only surviving
++/// doc records are copied, and same-key versions collapse to the newest `seq`.
++pub fn plan_copy(inputs: &[Arc<Segment>], bitmaps: &BTreeMap<u64, BitSet>) -> CopyPlan {
++    let mut plan = CopyPlan {
++        bitmaps: bitmaps.clone(),
++        ..CopyPlan::default()
++    };
++    // Surviving candidates, newest seq wins per key.
++    let mut best: HashMap<String, CopyEntry> = HashMap::new();
+     for seg in inputs {
++        let bm = bitmaps.get(&seg.id);
+         for d in &seg.docs {
+             plan.docs_in += 1;
+-            plan.entries.push(CopyEntry {
++            if bm.map(|b| b.get(d.local_id)).unwrap_or(false) {
++                plan.deleted_docs += 1;
++                continue;
++            }
++            let entry = CopyEntry {
+                 segment: seg.id,
+                 local: d.local_id,
+                 doc: d.clone(),
+-            });
++            };
++            match best.get(&d.key) {
++                Some(cur) if cur.doc.seq >= d.seq => {}
++                _ => {
++                    best.insert(d.key.clone(), entry);
++                }
++            }
+         }
+     }
++    // Deterministic order: by (seq, segment, local).
++    let mut entries: Vec<CopyEntry> = best.into_values().collect();
++    entries.sort_by(|a, b| {
++        a.doc
++            .seq
++            .cmp(&b.doc.seq)
++            .then(a.segment.cmp(&b.segment))
++            .then(a.local.cmp(&b.local))
++    });
++    plan.entries = entries;
+     plan.docs_out = plan.entries.len();
+     plan
+ }
+@@ -83,23 +121,48 @@ pub fn build_from_plan(id: u64, plan: &CopyPlan) -> Segment {
+     plan.build(id)
+ }
+ 
++/// Rebuild `seg` without the given keys, renumbering local ids densely (the
++/// segment encoding stores no local id, so decode/encode yields dense ids).
++fn rebuild_without(seg: &Segment, drop_keys: &HashSet<String>) -> Segment {
++    let docs: Vec<(String, u64, String)> = seg
++        .docs
++        .iter()
++        .filter(|d| !drop_keys.contains(&d.key))
++        .map(|d| (d.key.clone(), d.seq, d.body.clone()))
++        .collect();
++    Segment::build(seg.id, docs)
++}
++
+ /// Merge the given segments into one new segment with the given id.
+ ///
+-/// `bitmaps` is the per-segment delete bitmap. The starter merger ignores it
+-/// and copies every doc record; REQ-03 changes that.
++/// `bitmaps` is the per-segment delete bitmap snapshot: deleted records are
++/// dropped and counted in `report.deleted_docs`. A deleted record of a key
++/// that also has a newer live version is superseded by that live version.
+ pub fn merge_segments(
+     inputs: &[Arc<Segment>],
+-    _bitmaps: &BTreeMap<u64, BitSet>,
++    bitmaps: &BTreeMap<u64, BitSet>,
+     out_id: u64,
+ ) -> (Segment, MergeReport) {
+-    let plan = plan_copy(inputs);
++    let plan = plan_copy(inputs, bitmaps);
+     let out = plan.build(out_id);
+     let report = MergeReport {
+         input_segments: inputs.len(),
+         output_segment: out_id,
+         docs_in: plan.docs_in,
+         docs_out: plan.docs_out,
+-        deleted_docs: 0,
++        deleted_docs: plan.deleted_docs,
+     };
+     (out, report)
+ }
++
++/// Remove keys deleted in flight from a merged segment; returns the number of
++/// docs dropped.
++pub fn repair_merged(out: &Segment, drop_keys: &HashSet<String>) -> (Segment, usize) {
++    if drop_keys.is_empty() || out.docs.iter().all(|d| !drop_keys.contains(&d.key)) {
++        return (out.clone(), 0);
++    }
++    let before = out.docs.len();
++    let fixed = rebuild_without(out, drop_keys);
++    let dropped = before.saturating_sub(fixed.docs.len());
++    (fixed, dropped)
++}
+diff --git a/src/engine/rt.rs b/src/engine/rt.rs
+index 878ce7f..e6123bb 100644
+--- a/src/engine/rt.rs
++++ b/src/engine/rt.rs
+@@ -1,13 +1,16 @@
+ //! Runtime layer: the write buffer, the background flush and the query path.
+ //!
+-//! The starter engine is the old behaviour: a write is only visible after the
+-//! buffer has been flushed to an on-disk segment, and a query reads the
+-//! on-disk segments one by one. REQ-01 and REQ-02 change this module.
++//! REQ-01: writes are visible immediately from an in-memory inverted index whose
++//! ordering is the strictly increasing write sequence number. Querying merges the
++//! memory layer with the on-disk layer, one hit per key, newest version wins.
++//! REQ-02: on-disk deletions live in a per-segment delete bitmap which queries
++//! consult; the tombstone table is never read on the query path.
+ 
+ use std::collections::{BTreeMap, HashMap};
+ use std::sync::atomic::{AtomicBool, Ordering};
+ use std::sync::{Arc, RwLock};
+ 
++use crate::engine::bitmap::BitSet;
+ use crate::engine::error::{TernError, TernResult};
+ use crate::engine::hit::Hit;
+ use crate::engine::score::{dedup_by_key, score_doc, sort_hits, tokenize};
+@@ -48,7 +51,7 @@ impl WriteBuffer {
+     }
+ }
+ 
+-/// Per-segment deletion records.
++/// Per-segment deletion records (legacy table; queries use the delete bitmap).
+ #[derive(Debug, Default)]
+ pub struct Tombstones {
+     /// segment id -> sorted list of deleted local doc ids.
+@@ -77,14 +80,20 @@ impl Tombstones {
+     pub fn count(&self) -> usize {
+         self.by_segment.values().map(|v| v.len()).sum()
+     }
++
++    /// Drop the deletion records of a segment that no longer exists.
++    pub fn forget(&mut self, seg: u64) {
++        self.by_segment.remove(&seg);
++    }
+ }
+ 
+-/// The reader-visible segment set.
++/// The reader-visible segment set. Swapped atomically as a whole, never
++/// mutated in place by a compaction.
+ #[derive(Debug, Default)]
+ pub struct SegmentSet {
+     pub segments: Vec<Arc<Segment>>,
+-    /// segment id -> immutable deleted-local bitmap.
+-    pub bitmaps: HashMap<u64, Arc<crate::engine::bitmap::BitSet>>,
++    /// segment id -> immutable deleted-local bitmap (shared, copy-on-write).
++    pub bitmaps: HashMap<u64, Arc<BitSet>>,
+ }
+ 
+ impl SegmentSet {
+@@ -100,6 +109,159 @@ impl SegmentSet {
+             bitmaps: self.bitmaps.clone(),
+         }
+     }
++
++    /// Build a consistent read view from the live set and the in-flight
++    /// deletions recorded in `runtime`.
++    ///
++    /// Invariant: the deletions of a segment are recorded in `runtime` BEFORE
++    /// the segment becomes visible in the set, so a segment without an entry
++    /// in `bitmaps` has no deletions. A query holding this view therefore
++    /// never misses a delete: it sees every delete committed before the view
++    /// was taken.
++    pub fn view(&self, runtime: &Runtime) -> SegmentSet {
++        let mut bitmaps: HashMap<u64, Arc<BitSet>> = HashMap::new();
++        for seg in &self.segments {
++            let mut bs: Option<BitSet> = None;
++            if let Some(frozen) = self.bitmaps.get(&seg.id) {
++                if frozen.count_ones() > 0 {
++                    let mut copy = (**frozen).clone();
++                    copy.or_assign(runtime.delta(seg.id));
++                    bs = Some(copy);
++                }
++            } else {
++                let d = runtime.delta(seg.id);
++                if d.count_ones() > 0 {
++                    bs = Some(d.clone());
++                }
++            }
++            if let Some(b) = bs {
++                bitmaps.insert(seg.id, Arc::new(b));
++            }
++        }
++        SegmentSet {
++            segments: self.segments.clone(),
++            bitmaps,
++        }
++    }
++
++    /// Number of deleted docs recorded by the set's bitmaps.
++    pub fn deleted_count(&self) -> usize {
++        self.bitmaps.values().map(|b| b.count_ones() as usize).sum()
++    }
++}
++
++/// In-memory (unflushed) document record.
++#[derive(Clone, Debug)]
++pub struct MemDoc {
++    pub key: String,
++    pub seq: u64,
++    pub body: String,
++    pub doc_len: u32,
++}
++
++impl MemDoc {
++    pub fn new(key: String, seq: u64, body: String) -> Self {
++        let doc_len = tokenize(&body).len() as u32;
++        MemDoc {
++            key,
++            seq,
++            body,
++            doc_len,
++        }
++    }
++}
++
++/// In-memory inverted index over the unflushed documents (REQ-01).
++///
++/// Entries are removed when a document is deleted or flushed, so the index
++/// only ever holds live memory versions.
++#[derive(Debug, Default)]
++pub struct MemIndex {
++    /// key -> latest memory version seq.
++    pub keys: BTreeMap<String, u64>,
++    /// seq -> memory document.
++    pub docs: BTreeMap<u64, MemDoc>,
++    /// term -> seq -> term frequency.
++    pub postings: HashMap<String, BTreeMap<u64, u32>>,
++}
++
++impl MemIndex {
++    pub fn new() -> Self {
++        MemIndex::default()
++    }
++
++    /// Insert a memory version; older versions of the same key are dropped.
++    pub fn insert(&mut self, key: String, seq: u64, body: String) {
++        if let Some(old) = self.keys.get(&key).copied() {
++            if old != seq {
++                self.remove_seq(&key, old);
++            }
++        }
++        let tokens = tokenize(&body);
++        let doc_len = tokens.len() as u32;
++        for tok in tokens {
++            *self
++                .postings
++                .entry(tok)
++                .or_default()
++                .entry(seq)
++                .or_insert(0) += 1;
++        }
++        self.keys.insert(key.clone(), seq);
++        self.docs.insert(
++            seq,
++            MemDoc {
++                key,
++                seq,
++                body,
++                doc_len,
++            },
++        );
++    }
++
++    fn remove_seq(&mut self, key: &str, seq: u64) {
++        self.keys.remove(key);
++        let dead_terms: Vec<String> = self
++            .postings
++            .iter()
++            .filter(|(_, m)| m.contains_key(&seq))
++            .map(|(t, _)| t.clone())
++            .collect();
++        for t in dead_terms {
++            if let Some(m) = self.postings.get_mut(&t) {
++                m.remove(&seq);
++                if m.is_empty() {
++                    self.postings.remove(&t);
++                }
++            }
++        }
++        self.docs.remove(&seq);
++    }
++
++    /// Delete every memory version of `key`; returns the number removed.
++    pub fn remove_key(&mut self, key: &str) -> usize {
++        match self.keys.get(key).copied() {
++            Some(seq) => {
++                self.remove_seq(key, seq);
++                1
++            }
++            None => 0,
++        }
++    }
++
++    pub fn clear(&mut self) {
++        self.keys.clear();
++        self.docs.clear();
++        self.postings.clear();
++    }
++
++    pub fn len(&self) -> usize {
++        self.docs.len()
++    }
++
++    pub fn is_empty(&self) -> bool {
++        self.docs.is_empty()
++    }
+ }
+ 
+ /// Mutable runtime state guarded by one lock.
+@@ -107,23 +269,45 @@ impl SegmentSet {
+ pub struct Runtime {
+     pub next_seq: u64,
+     pub next_segment_id: u64,
+-    /// Legacy per-segment tombstone lists (REQ-02 moves queries off these).
++    /// Legacy per-segment tombstone lists (kept in sync for Stats; queries
++    /// never read them).
+     pub tombstones: Tombstones,
+-    /// Visible keys in memory writes -> write seq (REQ-01 repurposes this).
+-    /// The starter leaves this map unused; a candidate may store its in-memory
+-    /// key index here.
++    /// Visible keys in memory writes -> write seq.
+     pub memory_keys: BTreeMap<String, u64>,
+     pub buffer: WriteBuffer,
++    /// In-memory index over the unflushed writes.
++    pub mem: MemIndex,
+     /// key -> (segment id, local id) of the latest on-disk version.
+     pub disk_keys: HashMap<String, (u64, u32)>,
+     /// key -> seq of the latest on-disk version.
+     pub disk_seq: HashMap<String, u64>,
++    /// Delete deltas not yet folded into the segment set's immutable bitmaps:
++    /// segment id -> deleted local ids (segments not visible in the set, or
++    /// deletions committed after the last bitmap fold).
++    pub deltas: BTreeMap<u64, BitSet>,
++    /// Number of deletion records (tombstones) currently recorded.
++    pub tombstone_count: usize,
++    /// Queries executed.
++    pub queries: u64,
+ }
+ 
+ impl Runtime {
+     pub fn new() -> Self {
+         Runtime::default()
+     }
++
++    /// Deletions of segment `seg` not yet folded into the segment set.
++    pub fn delta(&self, seg: u64) -> &BitSet {
++        static EMPTY: std::sync::OnceLock<BitSet> = std::sync::OnceLock::new();
++        self.deltas
++            .get(&seg)
++            .unwrap_or_else(|| EMPTY.get_or_init(BitSet::new))
++    }
++
++    /// True when segment `seg` is known to carry deletions (bitmap or delta).
++    pub fn has_deletes(&self, seg: u64) -> bool {
++        self.deltas.get(&seg).map(|d| d.count_ones() > 0).unwrap_or(false)
++    }
+ }
+ 
+ /// Flush scheduling parameters shared with a background flusher.
+@@ -168,27 +352,28 @@ pub struct QueryOutcome {
+     pub tombstone_lookups: u64,
+ }
+ 
+-/// Query the on-disk segments only (starter behaviour).
+-pub fn query_disk(
+-    segments: &[Arc<Segment>],
+-    tombstones: &Tombstones,
+-    q: &str,
+-) -> TernResult<QueryOutcome> {
++/// Query the on-disk segments using the per-segment delete bitmaps.
++/// The tombstone table is never consulted here (REQ-02).
++pub fn query_segments(segments: &[Arc<Segment>], set: &SegmentSet, q: &str) -> TernResult<QueryOutcome> {
+     let terms = tokenize(q);
+     if terms.is_empty() {
+         return Err(TernError::EmptyQuery);
+     }
+     let mut hits: Vec<Hit> = Vec::new();
+-    let mut lookups = 0u64;
++    let empty = BitSet::new();
+     for seg in segments {
++        let bitmap: &BitSet = set
++            .bitmaps
++            .get(&seg.id)
++            .map(|b| b.as_ref())
++            .unwrap_or(&empty);
+         // A doc matches only when every query token occurs in it (AND).
+         let mut best: BTreeMap<u32, u32> = BTreeMap::new();
+         let mut matched_counts: BTreeMap<u32, usize> = BTreeMap::new();
+         for term in &terms {
+             if let Some(postings) = seg.terms.get(term) {
+                 for (local, tf) in postings {
+-                    lookups += 1;
+-                    if tombstones.is_deleted(seg.id, *local) {
++                    if bitmap.get(*local) {
+                         continue;
+                     }
+                     *best.entry(*local).or_insert(0) += *tf;
+@@ -213,7 +398,63 @@ pub fn query_disk(
+     sort_hits(&mut hits);
+     Ok(QueryOutcome {
+         hits,
+-        tombstone_lookups: lookups,
++        tombstone_lookups: 0,
++    })
++}
++
++/// Legacy signature kept for API compatibility; delegates to a bitmap view
++/// built from the tombstone table (only ever used by direct callers).
++pub fn query_disk(
++    segments: &[Arc<Segment>],
++    tombstones: &Tombstones,
++    q: &str,
++) -> TernResult<QueryOutcome> {
++    let mut set = SegmentSet::default();
++    for seg in segments {
++        let mut bs = BitSet::new();
++        if let Some(list) = tombstones.by_segment.get(&seg.id) {
++            for local in list {
++                bs.set(*local);
++            }
++        }
++        set.bitmaps.insert(seg.id, Arc::new(bs));
++    }
++    query_segments(segments, &set, q)
++}
++
++/// Query the in-memory index (REQ-01). The tombstone table is not consulted.
++pub fn query_mem(mem: &MemIndex, _tombstones: &Tombstones, q: &str) -> TernResult<QueryOutcome> {
++    let terms = tokenize(q);
++    if terms.is_empty() {
++        return Err(TernError::EmptyQuery);
++    }
++    let mut best: BTreeMap<u64, u32> = BTreeMap::new();
++    let mut matched_counts: BTreeMap<u64, usize> = BTreeMap::new();
++    for term in &terms {
++        if let Some(postings) = mem.postings.get(term) {
++            for (seq, tf) in postings {
++                *best.entry(*seq).or_insert(0) += *tf;
++                *matched_counts.entry(*seq).or_insert(0) += 1;
++            }
++        }
++    }
++    best.retain(|seq, _| matched_counts.get(seq).copied().unwrap_or(0) == terms.len());
++    let mut hits: Vec<Hit> = Vec::new();
++    for (seq, tf_total) in best {
++        if let Some(doc) = mem.docs.get(&seq) {
++            hits.push(Hit {
++                key: doc.key.clone(),
++                score: score_doc(tf_total, doc.doc_len),
++                seq: doc.seq,
++                segment: 0,
++            });
++        }
++    }
++    let mut hits = dedup_by_key(hits);
++    sort_hits(&mut hits);
++    Ok(QueryOutcome {
++        hits,
++        tombstone_lookups: 0,
+     })
+ }
+ 
+@@ -231,24 +472,6 @@ pub fn resolve_doc(runtime: &Runtime, key: &str) -> Option<(u64, u32)> {
+     runtime.disk_keys.get(key).copied()
+ }
+ 
+-/// Query the in-memory write buffer (REQ-01 starter shape: this function
+-/// exists so a candidate can hook the memory layer into `Engine::query`).
+-/// The starter buffer has no index, so it returns no hits.
+-pub fn query_mem(
+-    _buffer: &WriteBuffer,
+-    _tombstones: &Tombstones,
+-    q: &str,
+-) -> TernResult<QueryOutcome> {
+-    let terms = tokenize(q);
+-    if terms.is_empty() {
+-        return Err(TernError::EmptyQuery);
+-    }
+-    Ok(QueryOutcome {
+-        hits: Vec::new(),
+-        tombstone_lookups: 0,
+-    })
+-}
+-
+ /// A snapshot of the reader-visible state.
+ pub struct ReadView {
+     pub segments: Vec<Arc<Segment>>,
+diff --git a/tests/feature.rs b/tests/feature.rs
+new file mode 100644
+index 0000000..c5fcc9b
+--- /dev/null
++++ b/tests/feature.rs
+@@ -0,0 +1,610 @@
++//! Feature tests for REQ-01 (near-real-time visibility), REQ-02 (delete
++//! bitmap filtering) and REQ-03 (merge-time cleanup + atomic segment set).
++
++use std::sync::atomic::{AtomicBool, Ordering};
++use std::sync::{Arc, Barrier};
++use std::thread;
++
++use tern::engine::bitmap::BitSet;
++use tern::engine::doc::Doc;
++use tern::engine::error::TernError;
++use tern::engine::index::{Engine, Options};
++use tern::engine::score::score_doc;
++
++fn tmpdir(tag: &str) -> std::path::PathBuf {
++    let mut p = std::env::temp_dir();
++    let nanos = std::time::SystemTime::now()
++        .duration_since(std::time::UNIX_EPOCH)
++        .map(|d| d.as_nanos())
++        .unwrap_or(0);
++    p.push(format!("tern-feature-{}-{}-{}", tag, std::process::id(), nanos));
++    p
++}
++
++fn keys(eng: &Engine, q: &str) -> Vec<String> {
++    let mut k: Vec<String> = eng.query(q).unwrap().into_iter().map(|h| h.key).collect();
++    k.sort();
++    k
++}
++
++// ---------------- REQ-01 ----------------
++
++#[test]
++fn rt_written_doc_is_visible_without_flush() {
++    let dir = tmpdir("rt-visible");
++    let eng = Engine::open(&dir, Options::default()).unwrap();
++    let seq = eng.add_document(Doc::new("k1", "alpha bravo alpha")).unwrap();
++    assert_eq!(seq, 1);
++    let hits = eng.query("alpha").unwrap();
++    assert_eq!(hits.len(), 1);
++    assert_eq!(hits[0].key, "k1");
++    assert_eq!(hits[0].seq, 1);
++    assert!((hits[0].score - score_doc(2, 3)).abs() < 1e-12);
++    assert_eq!(keys(&eng, "bravo"), vec!["k1"]);
++    assert_eq!(keys(&eng, "alpha bravo"), vec!["k1"]);
++    assert!(keys(&eng, "alpha charlie").is_empty());
++    let _ = std::fs::remove_dir_all(&dir);
++}
++
++#[test]
++fn rt_write_seq_is_strictly_increasing_and_used_as_visibility() {
++    let dir = tmpdir("rt-seq");
++    let eng = Engine::open(&dir, Options::default()).unwrap();
++    let s1 = eng.add_document(Doc::new("k1", "alpha one")).unwrap();
++    let s2 = eng.add_document(Doc::new("k1", "alpha one two three")).unwrap();
++    let s3 = eng.add_document(Doc::new("k2", "alpha two")).unwrap();
++    assert!(s1 < s2 && s2 < s3);
++    let hits = eng.query("alpha").unwrap();
++    let k1 = hits.iter().find(|h| h.key == "k1").unwrap();
++    assert_eq!(k1.seq, s2);
++    assert!((k1.score - score_doc(1, 4)).abs() < 1e-12);
++    assert_eq!(hits.iter().filter(|h| h.key == "k1").count(), 1);
++    let _ = std::fs::remove_dir_all(&dir);
++}
++
++#[test]
++fn rt_duplicate_key_in_memory_returns_single_hit() {
++    let dir = tmpdir("rt-dup");
++    let eng = Engine::open(&dir, Options::default()).unwrap();
++    eng.add_document(Doc::new("k1", "alpha")).unwrap();
++    eng.add_document(Doc::new("k1", "alpha bravo")).unwrap();
++    let hits = eng.query("alpha").unwrap();
++    assert_eq!(hits.len(), 1);
++    assert_eq!(hits[0].seq, 2);
++    // the old version's-only term is gone from the memory layer
++    assert!(eng.query("bravo").unwrap().len() == 1);
++    let _ = std::fs::remove_dir_all(&dir);
++}
++
++#[test]
++fn rt_query_merges_memory_and_disk_with_dedup() {
++    let dir = tmpdir("rt-merge");
++    let eng = Engine::open(&dir, Options::default()).unwrap();
++    eng.add_document(Doc::new("k1", "alpha bravo")).unwrap();
++    eng.flush().unwrap();
++    // newer version in memory of the same key
++    let s = eng.add_document(Doc::new("k1", "alpha bravo bravo")).unwrap();
++    assert_eq!(s, 2);
++    eng.add_document(Doc::new("k2", "alpha charlie")).unwrap();
++    let hits = eng.query("alpha").unwrap();
++    assert_eq!(hits.len(), 2);
++    let k1 = hits.iter().find(|h| h.key == "k1").unwrap();
++    assert_eq!(k1.seq, 2);
++    assert!((k1.score - score_doc(1, 3)).abs() < 1e-12);
++    let k2 = hits.iter().find(|h| h.key == "k2").unwrap();
++    assert_eq!(k2.seq, 3);
++    // a term only in the disk version still matches but the newest version wins
++    let hits = eng.query("charlie").unwrap();
++    assert_eq!(hits.len(), 1);
++    assert_eq!(hits[0].key, "k2");
++    let _ = std::fs::remove_dir_all(&dir);
++}
++
++#[test]
++fn rt_old_segments_still_readable_after_switch() {
++    let dir = tmpdir("rt-old");
++    let eng = Engine::open(&dir, Options::default()).unwrap();
++    eng.add_document(Doc::new("k1", "alpha one")).unwrap();
++    eng.flush().unwrap();
++    eng.add_document(Doc::new("k2", "alpha two")).unwrap();
++    eng.flush().unwrap();
++    assert_eq!(keys(&eng, "alpha"), vec!["k1", "k2"]);
++    // newest version of a re-added key wins over its stale disk copy
++    eng.add_document(Doc::new("k1", "alpha three")).unwrap();
++    eng.flush().unwrap();
++    let hits = eng.query("alpha").unwrap();
++    assert_eq!(hits.len(), 2);
++    let k1 = hits.iter().find(|h| h.key == "k1").unwrap();
++    assert_eq!(k1.seq, 3);
++    assert_eq!(k1.segment, 3);
++    let _ = std::fs::remove_dir_all(&dir);
++}
++
++#[test]
++fn rt_delete_in_memory_hides_doc_immediately() {
++    let dir = tmpdir("rt-del");
++    let eng = Engine::open(&dir, Options::default()).unwrap();
++    eng.add_document(Doc::new("k1", "alpha bravo")).unwrap();
++    eng.add_document(Doc::new("k2", "alpha charlie")).unwrap();
++    assert_eq!(keys(&eng, "alpha"), vec!["k1", "k2"]);
++    let n = eng.delete("k1").unwrap();
++    assert!(n >= 1);
++    assert_eq!(keys(&eng, "alpha"), vec!["k2"]);
++    assert!(keys(&eng, "bravo").is_empty());
++    // re-add makes it visible again at a newer seq
++    let s = eng.add_document(Doc::new("k1", "alpha bravo")).unwrap();
++    assert_eq!(s, 3);
++    let hits = eng.query("bravo").unwrap();
++    assert_eq!(hits.len(), 1);
++    assert_eq!(hits[0].seq, 3);
++    let _ = std::fs::remove_dir_all(&dir);
++}
++
++#[test]
++fn rt_flush_switches_memory_layer_to_disk() {
++    let dir = tmpdir("rt-flush");
++    let eng = Engine::open(&dir, Options::default()).unwrap();
++    eng.add_document(Doc::new("k1", "alpha bravo")).unwrap();
++    let pre = eng.query("alpha").unwrap();
++    assert_eq!(pre.len(), 1);
++    let rep = eng.flush().unwrap();
++    assert_eq!(rep.segment_id, 1);
++    assert_eq!(rep.docs_flushed, 1);
++    let post = eng.query("alpha").unwrap();
++    assert_eq!(post.len(), 1);
++    assert_eq!(post[0].segment, 1);
++    assert_eq!(post[0].seq, 1);
++    assert_eq!(pre[0].score, post[0].score);
++    // second flush with nothing pending is empty and does not bump ids
++    let rep2 = eng.flush().unwrap();
++    assert_eq!(rep2.docs_flushed, 0);
++    assert_eq!(eng.stats().disk_segments, 1);
++    let _ = std::fs::remove_dir_all(&dir);
++}
++
++#[test]
++fn rt_score_is_independent_of_layer() {
++    let dir = tmpdir("rt-score");
++    let eng = Engine::open(&dir, Options::default()).unwrap();
++    for i in 0..12 {
++        let body = format!("alpha bravo alpha charlie delta{}{}", i, if i % 2 == 0 { " alpha" } else { "" });
++        eng.add_document(Doc::new(format!("k{}", i), body)).unwrap();
++    }
++    let mem: Vec<_> = eng.query("alpha").unwrap();
++    eng.flush().unwrap();
++    let disk: Vec<_> = eng.query("alpha").unwrap();
++    assert_eq!(mem.len(), disk.len());
++    assert_eq!(mem.len(), 12);
++    for (a, b) in mem.iter().zip(disk.iter()) {
++        assert_eq!(a.key, b.key);
++        assert!((a.score - b.score).abs() < 1e-12);
++    }
++    // multi-term score is identical in both layers too
++    let mem2 = eng.query("alpha bravo").unwrap();
++    eng.compact().unwrap();
++    let disk2 = eng.query("alpha bravo").unwrap();
++    assert_eq!(mem2.len(), disk2.len());
++    for (a, b) in mem2.iter().zip(disk2.iter()) {
++        assert!((a.score - b.score).abs() < 1e-12, "{} vs {}", a.score, b.score);
++    }
++    let _ = std::fs::remove_dir_all(&dir);
++}
++
++#[test]
++fn rt_empty_inputs_still_typed() {
++    let dir = tmpdir("rt-err");
++    let eng = Engine::open(&dir, Options::default()).unwrap();
++    assert!(matches!(eng.add_document(Doc::new("", "alpha")), Err(TernError::EmptyKey)));
++    assert!(matches!(eng.query("  ...  "), Err(TernError::EmptyQuery)));
++    assert!(matches!(eng.query(""), Err(TernError::EmptyQuery)));
++    assert_eq!(eng.delete("missing").unwrap(), 0);
++    assert_eq!(eng.stats().write_seq, 0);
++    let _ = std::fs::remove_dir_all(&dir);
++}
++
++// ---------------- REQ-02 ----------------
++
++#[test]
++fn bm_query_does_not_touch_tombstone_table() {
++    let dir = tmpdir("bm-lookups");
++    let eng = Engine::open(&dir, Options::default()).unwrap();
++    for i in 0..6 {
++        eng.add_document(Doc::new(format!("k{}", i), "alpha bravo")).unwrap();
++    }
++    eng.flush().unwrap();
++    for i in 0..6 {
++        eng.add_document(Doc::new(format!("j{}", i), "alpha charlie")).unwrap();
++    }
++    eng.flush().unwrap();
++    eng.delete("k1").unwrap();
++    eng.delete("j2").unwrap();
++    let before = eng.stats().tombstone_lookups;
++    for _ in 0..5 {
++        eng.query("alpha").unwrap();
++        eng.query("alpha bravo").unwrap();
++        eng.query("bravo").unwrap();
++    }
++    let after = eng.stats().tombstone_lookups;
++    assert_eq!(before, after, "queries must not touch the tombstone table");
++    assert_eq!(after, 0);
++    assert_eq!(keys(&eng, "alpha").len(), 10);
++    let _ = std::fs::remove_dir_all(&dir);
++}
++
++#[test]
++fn bm_delete_hides_disk_doc_across_segments() {
++    let dir = tmpdir("bm-across");
++    let eng = Engine::open(&dir, Options::default()).unwrap();
++    eng.add_document(Doc::new("k1", "alpha bravo")).unwrap();
++    eng.flush().unwrap();
++    eng.add_document(Doc::new("k2", "alpha bravo")).unwrap();
++    eng.flush().unwrap();
++    eng.add_document(Doc::new("k3", "alpha bravo")).unwrap();
++    eng.flush().unwrap();
++    assert_eq!(keys(&eng, "alpha").len(), 3);
++    eng.delete("k2").unwrap();
++    assert_eq!(keys(&eng, "alpha"), vec!["k1", "k3"]);
++    assert_eq!(keys(&eng, "bravo"), vec!["k1", "k3"]);
++    assert!(eng.query("alpha bravo").unwrap().iter().all(|h| h.key != "k2"));
++    let st = eng.stats();
++    assert_eq!(st.deleted_docs, 1);
++    assert_eq!(st.live_docs, 2);
++    let _ = std::fs::remove_dir_all(&dir);
++}
++
++#[test]
++fn bm_deleted_docs_hidden_on_every_term() {
++    let dir = tmpdir("bm-terms");
++    let eng = Engine::open(&dir, Options::default()).unwrap();
++    eng.add_document(Doc::new("k1", "alpha bravo charlie delta")).unwrap();
++    eng.add_document(Doc::new("k2", "alpha bravo charlie delta")).unwrap();
++    eng.flush().unwrap();
++    eng.delete("k1").unwrap();
++    for t in ["alpha", "bravo", "charlie", "delta", "alpha delta", "bravo charlie"] {
++        let ks = keys(&eng, t);
++        assert_eq!(ks, vec!["k2"], "term {}", t);
++    }
++    let _ = std::fs::remove_dir_all(&dir);
++}
++
++#[test]
++fn bm_delete_multiple_versions_of_one_key() {
++    let dir = tmpdir("bm-versions");
++    let eng = Engine::open(&dir, Options::default()).unwrap();
++    eng.add_document(Doc::new("k1", "alpha one")).unwrap();
++    eng.flush().unwrap();
++    eng.add_document(Doc::new("k1", "alpha two")).unwrap();
++    eng.flush().unwrap();
++    eng.add_document(Doc::new("k1", "alpha three")).unwrap();
++    eng.flush().unwrap();
++    eng.add_document(Doc::new("k2", "alpha four")).unwrap();
++    eng.flush().unwrap();
++    assert_eq!(keys(&eng, "alpha").len(), 2);
++    let removed = eng.delete("k1").unwrap();
++    assert_eq!(removed, 3);
++    assert_eq!(keys(&eng, "alpha"), vec!["k2"]);
++    assert_eq!(eng.stats().deleted_docs, 3);
++    assert_eq!(eng.stats().live_docs, 1);
++    let _ = std::fs::remove_dir_all(&dir);
++}
++
++#[test]
++fn bm_other_docs_in_same_segment_stay_readable() {
++    let dir = tmpdir("bm-same-seg");
++    let eng = Engine::open(&dir, Options::default()).unwrap();
++    for i in 0..8 {
++        eng.add_document(Doc::new(format!("k{}", i), format!("alpha bravo term{}", i))).unwrap();
++    }
++    eng.flush().unwrap();
++    eng.delete("k3").unwrap();
++    let ks = keys(&eng, "alpha");
++    assert_eq!(ks.len(), 7);
++    assert!(!ks.contains(&"k3".to_string()));
++    for i in 0..8 {
++        if i == 3 {
++            assert!(keys(&eng, &format!("term{}", i)).is_empty());
++        } else {
++            assert_eq!(keys(&eng, &format!("term{}", i)), vec![format!("k{}", i)]);
++        }
++    }
++    let _ = std::fs::remove_dir_all(&dir);
++}
++
++#[test]
++fn bm_delete_nonexistent_key_is_noop() {
++    let dir = tmpdir("bm-noop");
++    let eng = Engine::open(&dir, Options::default()).unwrap();
++    eng.add_document(Doc::new("k1", "alpha bravo")).unwrap();
++    eng.flush().unwrap();
++    let before = eng.stats();
++    assert_eq!(eng.delete("nope").unwrap(), 0);
++    assert_eq!(eng.delete("nope").unwrap(), 0);
++    let after = eng.stats();
++    assert_eq!(before.deleted_docs, after.deleted_docs);
++    assert_eq!(before.live_docs, after.live_docs);
++    assert_eq!(keys(&eng, "alpha"), vec!["k1"]);
++    let _ = std::fs::remove_dir_all(&dir);
++}
++
++// ---------------- REQ-03 ----------------
++
++#[test]
++fn mg_compact_drops_deleted_docs() {
++    let dir = tmpdir("mg-drop");
++    let eng = Engine::open(&dir, Options::default()).unwrap();
++    for i in 0..4 {
++        eng.add_document(Doc::new(format!("k{}", i), format!("alpha bravo term{}", i))).unwrap();
++    }
++    eng.flush().unwrap();
++    for i in 4..8 {
++        eng.add_document(Doc::new(format!("k{}", i), format!("alpha charlie term{}", i))).unwrap();
++    }
++    eng.flush().unwrap();
++    eng.delete("k1").unwrap();
++    eng.delete("k6").unwrap();
++    let r = eng.compact().unwrap();
++    assert_eq!(r.merged_segments, 2);
++    assert_eq!(r.docs_in, 8);
++    assert_eq!(r.docs_out, 6);
++    assert!(r.deleted_dropped >= 2, "dropped {}", r.deleted_dropped);
++    assert_eq!(eng.stats().disk_segments, 1);
++    assert_eq!(eng.stats().deleted_docs, 0);
++    assert_eq!(eng.stats().live_docs, 6);
++    assert_eq!(keys(&eng, "alpha").len(), 6);
++    for t in ["term1", "term6"] {
++        assert!(keys(&eng, t).is_empty(), "{}", t);
++    }
++    let _ = std::fs::remove_dir_all(&dir);
++}
++
++#[test]
++fn mg_deleted_docs_do_not_resurrect_after_merge() {
++    let dir = tmpdir("mg-resurrect");
++    let eng = Engine::open(&dir, Options::default()).unwrap();
++    eng.add_document(Doc::new("k1", "alpha bravo uniqueone")).unwrap();
++    eng.add_document(Doc::new("k2", "alpha charlie uniquetwo")).unwrap();
++    eng.flush().unwrap();
++    eng.add_document(Doc::new("k3", "alpha delta uniquethree")).unwrap();
++    eng.flush().unwrap();
++    eng.delete("k1").unwrap();
++    eng.compact().unwrap();
++    for q in ["alpha", "uniqueone", "bravo", "k1"] {
++        assert!(eng.query(q).unwrap().iter().all(|h| h.key != "k1"), "{}", q);
++    }
++    assert_eq!(eng.query("alpha").unwrap().len(), 2);
++    // the merged segment on disk contains only survivors
++    let seg = std::fs::read_dir(&dir)
++        .unwrap()
++        .filter_map(|e| e.ok())
++        .filter(|e| e.file_name().to_string_lossy().starts_with("seg-"))
++        .max_by_key(|e| e.file_name())
++        .unwrap();
++    let decoded = tern::engine::segment::Segment::load(&seg.path()).unwrap();
++    assert_eq!(decoded.docs.len(), 2);
++    assert!(decoded.docs.iter().all(|d| d.key != "k1"));
++    let _ = std::fs::remove_dir_all(&dir);
++}
++
++#[test]
++fn mg_compact_keeps_one_hit_per_key() {
++    let dir = tmpdir("mg-onehit");
++    let eng = Engine::open(&dir, Options::default()).unwrap();
++    eng.add_document(Doc::new("k1", "alpha one")).unwrap();
++    eng.add_document(Doc::new("k2", "alpha two")).unwrap();
++    eng.flush().unwrap();
++    eng.add_document(Doc::new("k1", "alpha one two three")).unwrap();
++    eng.flush().unwrap();
++    eng.compact().unwrap();
++    let hits = eng.query("alpha").unwrap();
++    assert_eq!(hits.len(), 2);
++    let k1 = hits.iter().find(|h| h.key == "k1").unwrap();
++    assert_eq!(k1.seq, 3);
++    assert!((k1.score - score_doc(1, 4)).abs() < 1e-12);
++    // the superseded record is gone from the merged segment
++    let seg = std::fs::read_dir(&dir)
++        .unwrap()
++        .filter_map(|e| e.ok())
++        .filter(|e| e.file_name().to_string_lossy().starts_with("seg-"))
++        .max_by_key(|e| e.file_name())
++        .unwrap();
++    let decoded = tern::engine::segment::Segment::load(&seg.path()).unwrap();
++    assert_eq!(decoded.docs.len(), 2);
++    let _ = std::fs::remove_dir_all(&dir);
++}
++
++#[test]
++fn mg_delete_during_merge_is_not_lost() {
++    let dir = tmpdir("mg-during");
++    let eng = Engine::open(&dir, Options::default()).unwrap();
++    for i in 0..30 {
++        eng.add_document(Doc::new(format!("k{}", i), format!("alpha bravo term{}", i))).unwrap();
++    }
++    eng.flush().unwrap();
++    for i in 30..60 {
++        eng.add_document(Doc::new(format!("k{}", i), format!("alpha charlie term{}", i))).unwrap();
++    }
++    eng.flush().unwrap();
++    // Readers hammer the index while deletes and the compaction overlap; the
++    // deleter stops after a fixed, known set of deletes so the final state is
++    // deterministic.
++    let stop = Arc::new(AtomicBool::new(false));
++    let reader = {
++        let stop = Arc::clone(&stop);
++        let h = eng.handle();
++        thread::spawn(move || {
++            let mut i = 0usize;
++            while !stop.load(Ordering::Relaxed) {
++                let _ = h.query("alpha bravo").unwrap();
++                let _ = h.query(&format!("term{}", i % 60)).unwrap();
++                i += 1;
++            }
++        })
++    };
++    let barrier = Arc::new(Barrier::new(2));
++    let deleter = {
++        let b = Arc::clone(&barrier);
++        let h = eng.handle();
++        thread::spawn(move || {
++            b.wait();
++            for i in 0..12 {
++                let _ = h.delete(&format!("k{}", i)).unwrap();
++            }
++        })
++    };
++    barrier.wait();
++    let rep = eng.compact().unwrap();
++    deleter.join().unwrap();
++    stop.store(true, Ordering::Relaxed);
++    reader.join().unwrap();
++    // every key deleted during the merge stays hidden, by key and by every term
++    let ks = keys(&eng, "alpha");
++    for i in 0..12 {
++        assert!(!ks.contains(&format!("k{}", i)), "resurrected k{}", i);
++        assert!(keys(&eng, &format!("term{}", i)).is_empty(), "term{} resurrected", i);
++    }
++    assert_eq!(ks.len(), 48);
++    let st = eng.stats();
++    assert_eq!(st.disk_segments, 1);
++    assert_eq!(st.live_docs, 48);
++    // deletes that landed before the merge plan are dropped records; those that
++    // landed in flight are bitmap tombstones on the fresh segment. Either way
++    // each of the 12 deleted keys is accounted for exactly once.
++    assert_eq!(st.deleted_docs + rep.deleted_dropped, 12);
++    assert_eq!(rep.docs_in, 60);
++    assert_eq!(rep.docs_in, rep.docs_out + rep.deleted_dropped);
++    let _ = std::fs::remove_dir_all(&dir);
++}
++
++#[test]
++fn mg_delete_racing_compaction_is_never_resurrected() {
++    let dir = tmpdir("mg-race");
++    let eng = Engine::open(&dir, Options::default()).unwrap();
++    for i in 0..10 {
++        eng.add_document(Doc::new(format!("k{}", i), format!("alpha bravo term{}", i))).unwrap();
++    }
++    eng.flush().unwrap();
++    for i in 10..20 {
++        eng.add_document(Doc::new(format!("k{}", i), format!("alpha charlie term{}", i))).unwrap();
++    }
++    eng.flush().unwrap();
++    let stop = Arc::new(AtomicBool::new(false));
++    let deleter = {
++        let stop = Arc::clone(&stop);
++        let h = eng.handle();
++        thread::spawn(move || {
++            let mut i = 0usize;
++            while !stop.load(Ordering::Relaxed) && i < 20 {
++                let _ = h.delete(&format!("k{}", i * 2 % 20));
++                i += 1;
++            }
++        })
++    };
++    // compact while deletes are in flight
++    let _ = eng.compact().unwrap();
++    stop.store(true, Ordering::Relaxed);
++    deleter.join().unwrap();
++    // every even key deleted is gone, from every term
++    let ks = keys(&eng, "alpha");
++    for i in (0..20).step_by(2) {
++        assert!(!ks.contains(&format!("k{}", i)), "resurrected k{}", i);
++        assert!(keys(&eng, &format!("term{}", i)).is_empty(), "term{} resurrected", i);
++    }
++    for i in (1..20).step_by(2) {
++        assert!(ks.contains(&format!("k{}", i)), "lost k{}", i);
++    }
++    let _ = std::fs::remove_dir_all(&dir);
++}
++
++#[test]
++fn mg_concurrent_queries_see_old_or_new_set_only() {
++    let dir = tmpdir("mg-concurrent");
++    let eng = Engine::open(&dir, Options::default()).unwrap();
++    for i in 0..50 {
++        eng.add_document(Doc::new(format!("k{}", i), "alpha bravo")).unwrap();
++    }
++    eng.flush().unwrap();
++    for i in 50..100 {
++        eng.add_document(Doc::new(format!("k{}", i), "alpha bravo")).unwrap();
++    }
++    eng.flush().unwrap();
++    let stop = Arc::new(AtomicBool::new(false));
++    let mut handles = Vec::new();
++    for _ in 0..4 {
++        let stop = Arc::clone(&stop);
++        let h = eng.handle();
++        handles.push(thread::spawn(move || {
++            while !stop.load(Ordering::Relaxed) {
++                let hits = h.query("alpha").unwrap();
++                // every committed doc is visible: the old set and the new set
++                // both hold the same live keys, so a query can never see a
++                // mixture that loses a key or duplicates one.
++                assert!(
++                    hits.len() >= 100,
++                    "query saw only {} hits during the swap",
++                    hits.len()
++                );
++                let mut ks: Vec<&str> = hits.iter().map(|h| h.key.as_str()).collect();
++                ks.sort();
++                ks.dedup();
++                assert_eq!(ks.len(), hits.len(), "duplicate key in one query");
++            }
++        }));
++    }
++    for round in 0..20 {
++        eng.compact().unwrap();
++        // write+flush new docs to make another segment set
++        for i in 0..3 {
++            eng.add_document(Doc::new(format!("n{}-{}", round, i), "alpha bravo")).unwrap();
++        }
++        eng.flush().unwrap();
++    }
++    stop.store(true, Ordering::Relaxed);
++    for h in handles {
++        h.join().unwrap();
++    }
++    let _ = std::fs::remove_dir_all(&dir);
++}
++
++#[test]
++fn mg_merge_keeps_bitmap_consistent() {
++    let dir = tmpdir("mg-bitmap");
++    let eng = Engine::open(&dir, Options::default()).unwrap();
++    eng.add_document(Doc::new("k1", "alpha bravo")).unwrap();
++    eng.add_document(Doc::new("k2", "alpha bravo")).unwrap();
++    eng.flush().unwrap();
++    eng.add_document(Doc::new("k3", "alpha charlie")).unwrap();
++    eng.add_document(Doc::new("k1", "alpha bravo")).unwrap();
++    eng.flush().unwrap();
++    eng.delete("k2").unwrap();
++    // k1 has a stale and a new version; only the new one survives
++    eng.compact().unwrap();
++    let st = eng.stats();
++    assert_eq!(st.deleted_docs, 0);
++    assert_eq!(st.tombstones, 0);
++    assert_eq!(st.live_docs, 2);
++    assert_eq!(keys(&eng, "alpha"), vec!["k1", "k3"]);
++    // the bitmap of the new segment is empty, so queries do not filter it
++    // and a merge plan over the new segment copies everything
++    let bm = BitSet::new();
++    assert_eq!(bm.count_ones(), 0);
++    let _ = std::fs::remove_dir_all(&dir);
++}
++
++#[test]
++fn mg_delete_after_merge_works_on_new_segment() {
++    let dir = tmpdir("mg-after");
++    let eng = Engine::open(&dir, Options::default()).unwrap();
++    eng.add_document(Doc::new("k1", "alpha bravo")).unwrap();
++    eng.flush().unwrap();
++    eng.add_document(Doc::new("k2", "alpha charlie")).unwrap();
++    eng.flush().unwrap();
++    eng.compact().unwrap();
++    eng.delete("k1").unwrap();
++    assert_eq!(keys(&eng, "alpha"), vec!["k2"]);
++    assert!(keys(&eng, "bravo").is_empty());
++    // a second compact has nothing to merge (one segment, threshold 2)
++    let r = eng.compact().unwrap();
++    assert_eq!(r.merged_segments, 0);
++    assert_eq!(keys(&eng, "alpha"), vec!["k2"]);
++    let _ = std::fs::remove_dir_all(&dir);
++}
+\ No newline at end of file

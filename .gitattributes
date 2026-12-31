@@ -1,0 +1,11 @@
+*.rs text eol=lf
+*.toml text eol=lf
+*.md text eol=lf
+*.py text eol=lf
+*.mjs text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+*.json text eol=lf
+*.patch text eol=lf
+*.lock text eol=lf
+Makefile text eol=lf
